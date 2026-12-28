@@ -19,7 +19,7 @@ impl Fixture {
             .join("install")
             .join(name);
         fs::remove_dir_all(&root).ok();
-        let installer = Installer::new(root.join("app"));
+        let installer = Installer::with_any_signer(root.join("app"));
         fs::create_dir_all(root.join("app")).unwrap();
         Self { root, installer }
     }
@@ -95,4 +95,15 @@ fn checks_weekly() {
     assert!(fixture.installer.check_is_due());
     fs::write(fixture.root.join("app").join("checked"), "").unwrap();
     assert!(!fixture.installer.check_is_due());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn refuses_builds_from_another_signer() {
+    let fixture = Fixture::new("signer");
+    let archive = fixture.archive(env!("CARGO_BIN_EXE_fake_soloist"));
+    let installer = Installer::new(fixture.root.join("app"));
+    let error = installer.stage(&archive).unwrap_err();
+    assert!(error.contains("not signed by Spotify"), "{error}");
+    assert!(!installer.has_staged());
 }

@@ -79,12 +79,27 @@ fn run(database: &Path, requests: &mpsc::Receiver<Request>, events: &Sender<Libr
     let emit = |event| {
         events.try_send(event).ok();
     };
-    let mut store = match Store::open(database) {
-        Ok(store) => store,
-        Err(error) => return emit(LibraryEvent::Failed(format!("Library database: {error}"))),
-    };
+    let mut store = None;
     let mut request = Request::Sync;
     loop {
+        if store.is_none() {
+            match Store::open(database) {
+                Ok(opened) => {
+                    store = Some(opened);
+                    // The app waits for this before it reads the library.
+                    emit(LibraryEvent::Changed);
+                }
+                Err(error) => emit(LibraryEvent::Failed(database_error(&error))),
+            }
+        }
+        let Some(store) = &mut store else {
+            // Trying again starts here.
+            match requests.recv() {
+                Ok(next) => request = next,
+                Err(_) => return,
+            }
+            continue;
+        };
         let connection = match request {
             Request::LogIn => {
                 emit(LibraryEvent::LoggingIn);
@@ -101,7 +116,7 @@ fn run(database: &Path, requests: &mpsc::Receiver<Request>, events: &Sender<Libr
         };
         let result = connection.and_then(|private| {
             emit(LibraryEvent::Syncing);
-            sync(&mut store, private, || emit(LibraryEvent::Changed))
+            sync(store, private, || emit(LibraryEvent::Changed))
         });
         emit(match result {
             Ok(()) => LibraryEvent::UpToDate,
@@ -113,6 +128,10 @@ fn run(database: &Path, requests: &mpsc::Receiver<Request>, events: &Sender<Libr
             Err(_) => return,
         };
     }
+}
+
+fn database_error(error: &impl std::fmt::Display) -> String {
+    format!("Library database: {error}")
 }
 
 fn log_in() -> Result<Private, Error> {
@@ -128,6 +147,6 @@ fn sync(store: &mut Store, mut private: Private, changed: impl FnMut()) -> Resul
         .and_then(|()| sync_liked(store, &mut private, changed))
         .map_err(|error| match error {
             SyncError::Source(error) => error,
-            SyncError::Store(error) => Error::Other(format!("Library database: {error}")),
+            SyncError::Store(error) => Error::Other(database_error(&error)),
         })
 }

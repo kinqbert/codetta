@@ -17,15 +17,27 @@ use crate::soloist::{create_private_dir, last_line};
 const HOST: &str = "https://soloist-builds.spotifycdn.com";
 const CHECK_EVERY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const BINARY: &str = "soloist";
+/// Spotify's Apple team ID. Its desktop app is signed by the same team.
+const SPOTIFY_TEAM: &str = "2FNC3A47ZF";
 
 #[derive(Clone, Debug)]
 pub struct Installer {
     dir: PathBuf,
+    /// Checked on macOS only: Linux builds carry no signature.
+    signer: Option<&'static str>,
 }
 
 impl Installer {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            signer: Some(SPOTIFY_TEAM),
+        }
+    }
+
+    /// For tests, where nothing is signed by Spotify.
+    pub fn with_any_signer(dir: PathBuf) -> Self {
+        Self { dir, signer: None }
     }
 
     /// Where the active build lives, whether or not it is there yet.
@@ -116,12 +128,17 @@ impl Installer {
             .arg(unpacked))?;
 
         let binary = find(unpacked).ok_or("The download has no Soloist in it")?;
-        // The signer isn't pinned yet: that needs the team ID of a real build.
-        #[cfg(target_os = "macos")]
-        run(Command::new("codesign")
-            .args(["--verify", "--strict"])
-            .arg(&binary))
-        .map_err(|reason| format!("The download has a bad signature: {reason}"))?;
+        if cfg!(target_os = "macos") {
+            let mut codesign = Command::new("codesign");
+            codesign.args(["--verify", "--strict"]);
+            if let Some(team) = self.signer {
+                codesign.arg("-R").arg(format!(
+                    "=anchor apple generic and certificate leaf[subject.OU] = \"{team}\""
+                ));
+            }
+            run(codesign.arg(&binary))
+                .map_err(|reason| format!("The download is not signed by Spotify: {reason}"))?;
+        }
         run(Command::new(&binary).arg("--version"))
             .map_err(|reason| format!("The downloaded Soloist does not run: {reason}"))?;
 

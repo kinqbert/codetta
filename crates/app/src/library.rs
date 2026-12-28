@@ -121,7 +121,6 @@ impl Library {
         let mut account = LibraryEvent::UpToDate;
         let (mut service, mut loader) = (None, None);
         if !options.demo {
-            Self::load(cx);
             match start_service() {
                 Ok(started) => service = Some(started),
                 Err(reason) => account = LibraryEvent::Failed(reason),
@@ -172,7 +171,7 @@ impl Library {
     /// Reads the library from disk, off the UI thread.
     fn load(cx: &mut Context<Self>) {
         let read = cx.background_executor().spawn(async {
-            let store = Store::open(&database()?).ok()?;
+            let store = Store::open_existing(&database()?).ok()?;
             store.liked_tracks().ok()
         });
         cx.spawn(async move |this, cx| {

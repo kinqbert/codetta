@@ -129,7 +129,7 @@ Setup happens once per machine, from a plain settings screen:
 Rules for the downloader:
 
 - HTTPS to Spotify's host only. No mirrors and no redirects to other hosts.
-- Spotify publishes no checksums. On macOS, check the code signature with `codesign` and pin the team ID once confirmed from a real build.
+- Spotify publishes no checksums. On macOS, check with `codesign` that Spotify's team (`2FNC3A47ZF`) signed it.
 - Unpack into a temporary folder, reject paths that escape it, run `soloist --version`, then swap it in with a rename.
 - Keep the previous build until the new one has started, so a bad update can be rolled back.
 - Check for updates weekly, and install only while nothing is playing.
@@ -168,11 +168,11 @@ Each milestone ends with something that runs. Do not start the next until its "d
 
 ### M1: Playback spike
 
-- [ ] Spawn Soloist, connect, reconnect
-- [ ] Soloist downloader and updater
-- [ ] Setup screen: download, key, pair
+- [x] Spawn Soloist, connect, reconnect
+- [x] Soloist downloader and updater
+- [x] Setup screen: download, key, pair
 - [ ] Play a hardcoded track; pause, seek, volume
-- [ ] Player bar driven by real events
+- [x] Player bar driven by real events
 
 **Done when:** a track plays reliably on both machines, Soloist starts and stops with the app, and killing it recovers without a restart.
 

@@ -1,8 +1,14 @@
 //! The local library, in SQLite.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
 
-use rusqlite::{Connection, OptionalExtension, Result, Row, Transaction, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Result, Row, Transaction, params,
+};
 
 use crate::{CoverId, Track, sync::LikedItem};
 
@@ -26,6 +32,8 @@ const MIGRATIONS: &[&str] = &["
 
 const LIKED_TOKEN: &str = "liked_sync_token";
 const ACCOUNT: &str = "account";
+/// How long to wait for another connection to finish.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 pub struct Store {
     db: Connection,
@@ -36,14 +44,22 @@ impl Store {
         Self::prepare(Connection::open(path)?)
     }
 
+    /// Opens a library for reading, without setting it up. Fails if there is
+    /// none yet. Unlike [`Store::open`], this never waits for a writer.
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(path, flags)?;
+        db.busy_timeout(PATIENCE)?;
+        Ok(Self { db })
+    }
+
     pub fn in_memory() -> Result<Self> {
         Self::prepare(Connection::open_in_memory()?)
     }
 
     fn prepare(mut db: Connection) -> Result<Self> {
-        db.busy_timeout(Duration::from_secs(5))?;
-        // Lets the UI read while a sync writes.
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.busy_timeout(PATIENCE)?;
+        use_wal(&db)?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         // Takes the write lock first, so two connections can't both migrate.
         let change = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -139,6 +155,23 @@ impl Store {
                 row.get(0)
             })
             .optional()
+    }
+}
+
+/// Lets the UI read while a sync writes. SQLite ignores the busy timeout for
+/// this one change, so wait here if another connection is making it too.
+fn use_wal(db: &Connection) -> Result<()> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match db.pragma_update(None, "journal_mode", "WAL") {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
     }
 }
 
