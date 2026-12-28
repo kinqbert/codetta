@@ -56,7 +56,7 @@ impl Player for FakePlayer {
                         uri,
                         title: track.title,
                         artist: track.artist,
-                        duration_ms: track.seconds as u64 * 1000,
+                        duration_ms: track.duration_ms as u64,
                     });
                     state.status = Status::Playing;
                     state.position = Position::now(0, 1.0);

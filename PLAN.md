@@ -161,7 +161,7 @@ Each milestone ends with something that runs. Do not start the next until its "d
 - [x] Window with 10,000 fake tracks and generated covers in a `uniform_list`
 - [x] Image LRU with texture release
 - [ ] Run `--empty` and `--bench 120` on the target Mac and record the results
-- [ ] Baseline measurement of the official Spotify app
+- [x] Baseline measurement of the official Spotify app: about 980 MB over 7 processes (one reading, 2026-12-28)
 
 **Done when:** scrolling end to end for 2 minutes stays within the frame and cover budgets, and RAM settles instead of growing.
 **If it fails:** fix images first. If an almost empty window is already over 120 MB, reconsider Iced before going further.
@@ -179,7 +179,7 @@ Each milestone ends with something that runs. Do not start the next until its "d
 ### M2: Login and library
 
 - [ ] librespot login, credentials stored in the system keychain
-- [ ] SQLite schema and migrations
+- [x] SQLite schema and migrations
 - [ ] Full sync of Liked Songs, then incremental sync
 - [ ] Real data in the track list; double-click or Enter to play
 
@@ -242,9 +242,9 @@ Each milestone ends with something that runs. Do not start the next until its "d
 
 ## Open questions
 
-- [ ] Is the target Mac Apple Silicon?
-- [ ] What does the official app use on it today?
-- [ ] Does the private API cover incremental sync for Liked Songs, or do we need to diff?
+- [x] Is the target Mac Apple Silicon? Yes, an M4.
+- [x] What does the official app use on it today? About 980 MB.
+- [ ] Does the private API cover incremental sync for Liked Songs, or do we need to diff? It has a request for changes since the last sync, and we use it. Not yet confirmed with a real account.
 - [ ] Which license?
 
 ## References

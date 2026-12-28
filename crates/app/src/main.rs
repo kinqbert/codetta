@@ -2,11 +2,16 @@ mod bench;
 mod covers;
 mod library;
 mod memory;
+mod panels;
+mod paths;
 mod playback;
 mod player_bar;
 mod theme;
 
-use std::{process::exit, time::Duration};
+use std::{
+    process::exit,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{prelude::*, *};
 use library::Library;
@@ -20,6 +25,7 @@ codetta [options]
   --tracks N     demo tracks to generate (default 10000)
   --cover-mb N   limit for decoded covers in RAM (default 12)
   --bench SECS   scroll the demo for SECS, print a report, quit
+  --timing       print how long the library took to appear
   --empty        open a blank window and nothing else, to measure GPUI alone";
 
 pub struct Options {
@@ -28,9 +34,11 @@ pub struct Options {
     cover_mb: usize,
     bench: Option<Duration>,
     empty: bool,
+    /// When the program started, if timing was asked for.
+    timing: Option<Instant>,
 }
 
-fn options() -> Result<Options, String> {
+fn options(started: Instant) -> Result<Options, String> {
     let mut options = Options {
         demo: false,
         tracks: 10_000,
@@ -38,6 +46,7 @@ fn options() -> Result<Options, String> {
         cover_mb: 12,
         bench: None,
         empty: false,
+        timing: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -54,6 +63,7 @@ fn options() -> Result<Options, String> {
                 options.bench = Some(Duration::from_secs(number()? as u64));
                 options.demo = true;
             }
+            "--timing" => options.timing = Some(started),
             "--empty" => options.empty = true,
             "--help" | "-h" => {
                 println!("{HELP}");
@@ -74,7 +84,7 @@ impl Render for Empty {
 }
 
 fn main() {
-    let options = options().unwrap_or_else(|error| {
+    let options = options(Instant::now()).unwrap_or_else(|error| {
         eprintln!("{error}\n\n{HELP}");
         exit(2);
     });

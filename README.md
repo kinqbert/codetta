@@ -1,8 +1,7 @@
 # Codetta
 
-A small, fast, native music client in Rust and GPUI. Early work: it plays through
-Spotify's Soloist player, but the library is still 10,000 made-up tracks, and every
-one of them plays the same test song. See [PLAN.md](PLAN.md).
+A small, fast, native music client in Rust and GPUI. Early work: it shows your
+Liked Songs and plays them through Spotify's Soloist player. See [PLAN.md](PLAN.md).
 
 ## Run
 
@@ -13,13 +12,15 @@ cargo run --release -- --demo   # no Soloist, no account, no sound
 ```
 
 You need Spotify Premium and your own Soloist API key. The first launch downloads
-Soloist from Spotify and walks you through the key and pairing.
+Soloist from Spotify, walks you through the key and pairing, then asks you to log
+in for your library. The login is kept in the system keychain.
 
 macOS needs Xcode's command line tools (`xcode-select --install`). Linux needs
 the development packages listed in `.github/workflows/ci.yml`.
 
 Keys: `j`/`k` or arrows to move, Page Up/Down, Home/End, Enter to play, Space to
-pause, left/right to seek, `-`/`=` for volume, Cmd+Q or Ctrl+Q to quit.
+pause, left/right to seek, `-`/`=` for volume, Cmd+R or Ctrl+R to sync, Cmd+Q or Ctrl+Q
+to quit.
 
 ## Test
 
@@ -33,6 +34,7 @@ Tests run against `fake_soloist`, a stand-in with the same flags and messages.
 
 ```sh
 cargo run --release -- --empty       # GPUI alone, read RAM in Activity Monitor
+cargo run --release -- --timing      # prints how long the library took to appear
 cargo run --release -- --bench 120   # scrolls by itself, prints a report, quits
 ```
 

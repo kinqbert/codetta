@@ -27,7 +27,12 @@ pub const DOWNLOAD_URL: &str =
 pub const TERMS_URL: &str = "https://www.spotify.com/legal/end-user-agreement/";
 pub const API_KEY_URL: &str = "https://developer.spotify.com/dashboard/soloist";
 
-const DEVICE_NAME: &str = "Codetta";
+/// Shown in Spotify's device list.
+pub const DEVICE_NAME: &str = if cfg!(target_os = "macos") {
+    "Codetta Mac"
+} else {
+    "Codetta PC"
+};
 const CACHE_MB: &str = "1024";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);

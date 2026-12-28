@@ -1,13 +1,11 @@
-//! The bar at the bottom, and the setup panel that sits above it when Soloist
-//! needs something from the user.
+//! The bar at the bottom.
 
+use codetta_core::clock;
 use codetta_player::Status;
 use gpui_kit::{prelude::*, *};
 
 use crate::{
-    library::{
-        ChooseSoloist, Download, GetKey, Install, Library, PasteKey, Retry, Terms, cover_box,
-    },
+    library::{Library, cover_box},
     playback::{Playback, Stage},
     theme,
 };
@@ -30,11 +28,7 @@ impl Library {
             _ => format!("{} / {}", clock(position), clock(duration)),
         };
         let volume = format!("vol {}", playback.volume);
-        let cover = playback
-            .track
-            .as_ref()
-            .and_then(|track| codetta_core::demo::find(&track.uri))
-            .and_then(|track| self.covers.get(track.cover));
+        let cover = self.cover_of_playing();
 
         div()
             .flex_none()
@@ -99,111 +93,6 @@ impl Library {
                     ),
             )
     }
-
-    pub fn setup_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let playback = self.playback.read(cx);
-        let choose = || button("choose", "Choose file", "O", ChooseSoloist);
-        let page = || button("page", "Download page", "G", Download);
-
-        let (title, text, buttons) = match &playback.stage {
-            Stage::Ready | Stage::Starting => return None,
-            Stage::NeedsBinary => (
-                "1 of 3 · Get Soloist",
-                "Soloist is Spotify's own player, and Codetta plays through it. You need \
-                 Spotify Premium. Downloading it means you agree to Spotify's terms."
-                    .into(),
-                vec![
-                    button("install", "Agree and download", "D", Install),
-                    button("terms", "Read the terms", "T", Terms),
-                    page(),
-                    choose(),
-                ],
-            ),
-            Stage::Installing => (
-                "Downloading Soloist…",
-                "This is about 11 MB, from Spotify's server.".into(),
-                vec![],
-            ),
-            Stage::NeedsKey => (
-                "2 of 3 · Add your API key",
-                "Create a key on Spotify's site and copy it, then paste it here. \
-                 It goes straight to Soloist."
-                    .into(),
-                vec![button("get-key", "Get a key", "A", GetKey), key_field()],
-            ),
-            Stage::NeedsPairing => (
-                "3 of 3 · Pair with your account",
-                "Open Spotify on a phone or computer on this network, start a song, \
-                 and pick \"Codetta\" from its device list."
-                    .into(),
-                vec![],
-            ),
-            Stage::Expired => (
-                "This Soloist build has expired",
-                "Builds stop working after 90 days. Your key and pairing are kept.".into(),
-                vec![
-                    button("install", "Download the current one", "D", Install),
-                    page(),
-                    choose(),
-                ],
-            ),
-            Stage::Failed(reason) => (
-                "Soloist keeps stopping",
-                reason.clone(),
-                vec![
-                    button("retry", "Try again", "R", Retry),
-                    button("install", "Download again", "D", Install),
-                    key_field(),
-                    choose(),
-                ],
-            ),
-        };
-        Some(
-            div()
-                .flex_none()
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .bg(rgb(theme::SELECTED))
-                .child(title)
-                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(text))
-                .when(!buttons.is_empty(), |panel| {
-                    panel.child(div().flex().flex_wrap().gap_2().children(buttons))
-                }),
-        )
-    }
-}
-
-/// Looks like a field, but only takes a paste: nobody types an API key, and it
-/// saves loading a text input.
-fn key_field() -> Stateful<Div> {
-    let key = if cfg!(target_os = "macos") {
-        "⌘V"
-    } else {
-        "Ctrl+V"
-    };
-    button("key", "Paste your key here", key, PasteKey)
-        .border_1()
-        .border_color(rgb(theme::MUTED))
-        .bg(rgb(theme::BACKGROUND))
-}
-
-fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .flex()
-        .gap_2()
-        .text_xs()
-        .rounded_sm()
-        .cursor_pointer()
-        .bg(rgb(theme::LINE))
-        .hover(|button| button.bg(rgb(theme::HOVER)))
-        .child(label.to_owned())
-        .child(div().text_color(rgb(theme::MUTED)).child(key.to_owned()))
-        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
 
 fn state_label(playback: &Playback) -> &'static str {
@@ -215,8 +104,4 @@ fn state_label(playback: &Playback) -> &'static str {
         (Stage::Ready, Status::Buffering) => "Loading · ",
         _ => "",
     }
-}
-
-fn clock(ms: u64) -> String {
-    format!("{}:{:02}", ms / 60_000, ms / 1_000 % 60)
 }

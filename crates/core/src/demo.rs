@@ -46,8 +46,8 @@ pub fn track(index: u32) -> Track {
         title: format!("{} {}", pick(&ADJECTIVES, r), pick(&NOUNS, r >> 8)),
         artist: pick(&BANDS, r >> 16).to_owned(),
         album: format!("{} {}", pick(&NOUNS, r >> 24), 1 + (r >> 32) % 9),
-        seconds: 110 + ((r >> 40) % 260) as u32,
-        cover: CoverId(index),
+        duration_ms: (110 + ((r >> 40) % 260) as u32) * 1000,
+        cover: Some(CoverId::Demo(index)),
     }
 }
 
@@ -61,8 +61,8 @@ pub fn library(count: u32) -> Vec<Track> {
 }
 
 /// A square cover as tightly packed BGRA, which is what GPUI expects.
-pub fn cover_bgra(id: CoverId, size: u32) -> Vec<u8> {
-    let r = mix(id.0 as u64 ^ 0xC0DE);
+pub fn cover_bgra(id: u32, size: u32) -> Vec<u8> {
+    let r = mix(id as u64 ^ 0xC0DE);
     let byte = |shift: u32| ((r >> shift) & 0xFF) as f32;
     let from = [byte(0), byte(8), byte(16)];
     let to = [byte(24), byte(32), byte(40)];
@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn cover_is_opaque_and_full_size() {
-        let cover = cover_bgra(CoverId(7), 72);
+        let cover = cover_bgra(7, 72);
         assert_eq!(cover.len(), 72 * 72 * 4);
         assert!(cover.iter().skip(3).step_by(4).all(|alpha| *alpha == 255));
     }

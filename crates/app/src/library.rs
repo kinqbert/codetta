@@ -1,26 +1,34 @@
 //! The main view: a status line, a virtualized track list and the player bar.
 
-use std::{ops::Range, time::Duration};
+use std::{
+    fs,
+    ops::Range,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use codetta_core::Track;
+use codetta_core::{CoverId, Track, store::Store};
 use codetta_player::{NowPlaying, soloist};
+use codetta_spotify::{CoverLoader, LibraryEvent, LibraryService};
 use gpui_kit::{prelude::*, *};
 
 use crate::{
     Options,
     bench::{Bench, mb},
     covers::Covers,
-    memory,
+    memory, paths,
     playback::{Playback, Stage},
     theme,
 };
 
 const ROW: f32 = 44.0;
-const COVER: f32 = 34.0;
+/// Spotify's small covers are 64 pixels, so this is sharp on a 2x display.
+const COVER: f32 = 32.0;
+/// Rows above and below the viewport whose covers load early.
+const MARGIN: usize = 12;
 const SEEK_STEP: i64 = 10_000;
 const VOLUME_STEP: i8 = 5;
-/// Until M2 brings the real library, every row plays this. From Soloist's docs.
-const TEST_TRACK: &str = "spotify:track:6rqhFgbbKwnb9MLmUQDhG6";
 
 actions!(
     library,
@@ -43,7 +51,9 @@ actions!(
         Download,
         GetKey,
         PasteKey,
-        Retry
+        Retry,
+        LogIn,
+        Sync
     ]
 );
 
@@ -72,6 +82,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-v", PasteKey, context),
         KeyBinding::new("ctrl-v", PasteKey, context),
         KeyBinding::new("r", Retry, context),
+        KeyBinding::new("l", LogIn, context),
+        KeyBinding::new("cmd-r", Sync, context),
+        KeyBinding::new("ctrl-r", Sync, context),
     ]);
 }
 
@@ -82,6 +95,12 @@ pub struct Library {
     focus: FocusHandle,
     pub covers: Covers,
     pub playback: Entity<Playback>,
+    /// What plays and its cover, kept so drawing doesn't search for it.
+    playing_cover: (Option<String>, Option<CoverId>),
+    /// `None` in demo mode, or if it could not start.
+    service: Option<LibraryService>,
+    pub account: LibraryEvent,
+    timing: Option<Instant>,
     bench: Option<Bench>,
 }
 
@@ -93,15 +112,127 @@ impl Library {
             cx.on_next_frame(window, Self::bench_frame);
         }
         let playback = cx.new(|cx| Playback::new(options.demo, cx));
-        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
+        cx.observe(&playback, |this, _, cx| {
+            this.find_playing_cover(false, cx);
+            cx.notify();
+        })
+        .detach();
+
+        let mut account = LibraryEvent::UpToDate;
+        let (mut service, mut loader) = (None, None);
+        if !options.demo {
+            Self::load(cx);
+            match start_service() {
+                Ok(started) => service = Some(started),
+                Err(reason) => account = LibraryEvent::Failed(reason),
+            }
+            loader = paths::cache_dir().and_then(|dir| CoverLoader::start(dir.join("covers")).ok());
+        }
+        if let Some(service) = &service {
+            let events = service.events();
+            cx.spawn(async move |this, cx| {
+                while let Ok(event) = events.recv().await {
+                    if this.update(cx, |this, cx| this.receive(event, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         Self {
-            tracks: codetta_core::demo::library(options.tracks),
+            tracks: if options.demo {
+                codetta_core::demo::library(options.tracks)
+            } else {
+                Vec::new()
+            },
+            playing_cover: (None, None),
+            service,
+            account,
+            timing: options.timing,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             focus,
             playback,
-            covers: Covers::new(options.cover_mb * 1024 * 1024),
+            covers: Covers::new(options.cover_mb * 1024 * 1024, loader),
             bench: options.bench.map(Bench::new),
+        }
+    }
+
+    fn receive(&mut self, event: LibraryEvent, cx: &mut Context<Self>) {
+        match event {
+            LibraryEvent::Changed => return Self::load(cx),
+            // We are online, so covers that failed may work now.
+            LibraryEvent::UpToDate => self.covers.retry_failed(),
+            _ => {}
+        }
+        self.account = event;
+        cx.notify();
+    }
+
+    /// Reads the library from disk, off the UI thread.
+    fn load(cx: &mut Context<Self>) {
+        let read = cx.background_executor().spawn(async {
+            let store = Store::open(&database()?).ok()?;
+            store.liked_tracks().ok()
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(tracks) = read.await {
+                this.update(cx, |this, cx| this.show(tracks, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Swaps in a new list and keeps the same track selected.
+    fn show(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        // At the top, stay at the top, so new songs come into view.
+        let selected = self.tracks.get(self.selected).filter(|_| self.selected > 0);
+        self.selected = selected
+            .and_then(|old| tracks.iter().position(|track| track.uri == old.uri))
+            .unwrap_or(0);
+        self.tracks = tracks;
+        self.find_playing_cover(true, cx);
+        if !self.tracks.is_empty()
+            && let Some(started) = self.timing.take()
+        {
+            let count = self.tracks.len();
+            println!("{count} tracks after {} ms", started.elapsed().as_millis());
+        }
+        cx.notify();
+    }
+
+    fn find_playing_cover(&mut self, reloaded: bool, cx: &App) {
+        let playing = self.playback.read(cx).track.as_ref();
+        let uri = playing.map(|track| track.uri.as_str());
+        if reloaded || uri != self.playing_cover.0.as_deref() {
+            let cover = uri
+                .and_then(|uri| self.tracks.iter().find(|track| track.uri == uri))
+                .and_then(|track| track.cover);
+            self.playing_cover = (uri.map(str::to_owned), cover);
+        }
+    }
+
+    pub fn cover_of_playing(&mut self) -> Option<Arc<RenderImage>> {
+        self.covers.get(self.playing_cover.1?)
+    }
+
+    fn log_in(&mut self) {
+        let wanted = matches!(
+            self.account,
+            LibraryEvent::LoggedOut | LibraryEvent::LoggingIn | LibraryEvent::Failed(_)
+        );
+        if let Some(service) = self.service.as_ref().filter(|_| wanted) {
+            service.log_in();
+        }
+    }
+
+    fn sync(&mut self) {
+        let idle = matches!(
+            self.account,
+            LibraryEvent::UpToDate | LibraryEvent::Failed(_)
+        );
+        if let Some(service) = self.service.as_ref().filter(|_| idle) {
+            service.sync();
         }
     }
 
@@ -122,20 +253,11 @@ impl Library {
             return;
         };
         self.playback.update(cx, |playback, cx| {
-            let track = if playback.demo {
-                NowPlaying {
-                    uri: track.uri.clone(),
-                    title: track.title.clone(),
-                    artist: track.artist.clone(),
-                    duration_ms: track.seconds as u64 * 1000,
-                }
-            } else {
-                NowPlaying {
-                    uri: TEST_TRACK.into(),
-                    title: "Test track".into(),
-                    artist: String::new(),
-                    duration_ms: 0,
-                }
+            let track = NowPlaying {
+                uri: track.uri.clone(),
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                duration_ms: track.duration_ms as u64,
             };
             playback.play(track, cx);
         });
@@ -210,13 +332,19 @@ impl Library {
         cx: &mut Context<Self>,
     ) -> Vec<Stateful<Div>> {
         let pixels = (COVER * window.scale_factor()).ceil() as u32;
-        self.covers
-            .want(visible.clone(), &self.tracks, pixels, window, cx);
+        let near =
+            visible.start.saturating_sub(MARGIN)..(visible.end + MARGIN).min(self.tracks.len());
+        let wanted: Vec<_> = self.tracks[near]
+            .iter()
+            .filter_map(|track| track.cover)
+            .chain(self.playing_cover.1)
+            .collect();
+        self.covers.want(&wanted, pixels, window, cx);
         visible.map(|index| self.row(index, cx)).collect()
     }
 
     fn row(&mut self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let cover = self.covers.get(self.tracks[index].cover);
+        let cover = self.tracks[index].cover.and_then(|id| self.covers.get(id));
         let track = &self.tracks[index];
         let playing = self
             .playback
@@ -268,7 +396,15 @@ impl Library {
             )
     }
 
-    fn status(&self) -> Div {
+    fn status(&self, cx: &App) -> Div {
+        let name = match self.playback.read(cx).demo {
+            true => "Demo library",
+            false => "Liked Songs",
+        };
+        let state = match self.account {
+            LibraryEvent::Syncing => " · syncing",
+            _ => "",
+        };
         let memory = memory::used().map_or("n/a".into(), |m| format!("{:.0} MB", mb(m)));
         div()
             .flex_none()
@@ -281,7 +417,7 @@ impl Library {
             .text_color(rgb(theme::MUTED))
             .border_b_1()
             .border_color(rgb(theme::LINE))
-            .child(format!("Demo library · {} tracks", self.tracks.len()))
+            .child(format!("{name} · {} tracks{state}", self.tracks.len()))
             .child(format!(
                 "app {memory} · {} covers, {:.1} MB",
                 self.covers.len(),
@@ -290,7 +426,19 @@ impl Library {
     }
 }
 
-pub fn cover_box(image: Option<std::sync::Arc<RenderImage>>) -> Div {
+fn database() -> Option<PathBuf> {
+    Some(paths::data_dir()?.join("library.db"))
+}
+
+fn start_service() -> Result<LibraryService, String> {
+    let database = database().ok_or("There is no home folder")?;
+    if let Some(folder) = database.parent() {
+        fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    }
+    LibraryService::start(database).map_err(|error| error.to_string())
+}
+
+pub fn cover_box(image: Option<Arc<RenderImage>>) -> Div {
     div()
         .flex_none()
         .size(px(COVER))
@@ -366,14 +514,16 @@ impl Render for Library {
                     cx.open_url(soloist::API_KEY_URL);
                 }
             }))
-            .child(self.status())
+            .on_action(cx.listener(|this, _: &LogIn, _, _| this.log_in()))
+            .on_action(cx.listener(|this, _: &Sync, _, _| this.sync()))
+            .child(self.status(cx))
             .child(
                 uniform_list("tracks", self.tracks.len(), cx.processor(Self::rows))
                     .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0(),
             )
-            .children(self.setup_panel(cx))
+            .children(self.panel(cx))
             .child(self.player_bar(cx))
     }
 }
@@ -395,6 +545,7 @@ mod tests {
             cover_mb: 1,
             bench: None,
             empty: false,
+            timing: None,
         };
         let (library, cx) = cx.add_window_view(|window, cx| Library::new(&options, window, cx));
         cx.run_until_parked();

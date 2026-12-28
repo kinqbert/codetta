@@ -1,7 +1,7 @@
 //! What is playing, and the connection to the player. Commands show their
 //! effect at once; the player's own events then confirm or undo it.
 
-use std::{env, fs, io, path::PathBuf, time::Duration};
+use std::{fs, io, path::PathBuf, time::Duration};
 
 use codetta_player::{
     Connection, FakePlayer, NowPlaying, Player, PlayerCommand, PlayerEvent, Position,
@@ -10,6 +10,8 @@ use codetta_player::{
     soloist::{self, Config},
 };
 use gpui_kit::{Context, PathPromptOptions, Task};
+
+use crate::paths::{cache_dir, data_dir};
 
 /// Soloist only confirms that it received a command. Ask for the real state
 /// this long after the last one, in case nothing came of it.
@@ -459,31 +461,6 @@ impl Playback {
     }
 }
 
-fn data_dir() -> Option<PathBuf> {
-    user_dir(
-        "Library/Application Support",
-        "XDG_DATA_HOME",
-        ".local/share",
-    )
-}
-
-fn cache_dir() -> Option<PathBuf> {
-    user_dir("Library/Caches", "XDG_CACHE_HOME", ".cache")
-}
-
-fn user_dir(macos: &str, variable: &str, linux: &str) -> Option<PathBuf> {
-    let home = || env::home_dir();
-    let parent = if cfg!(target_os = "macos") {
-        home()?.join(macos)
-    } else {
-        env::var_os(variable)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| Some(home()?.join(linux)))?
-    };
-    Some(parent.join("codetta"))
-}
-
 /// Holds the path to Soloist. Written once a key is saved, so if it exists,
 /// setup is done.
 fn saved_binary_file() -> Option<PathBuf> {
@@ -530,7 +507,7 @@ mod tests {
             uri: track.uri,
             title: track.title,
             artist: track.artist,
-            duration_ms: track.seconds as u64 * 1000,
+            duration_ms: track.duration_ms as u64,
         }
     }
 

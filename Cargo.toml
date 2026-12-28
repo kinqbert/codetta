@@ -12,9 +12,10 @@ publish = false
 [workspace.dependencies]
 codetta-core = { path = "crates/core" }
 codetta-player = { path = "crates/player" }
+codetta-spotify = { path = "crates/spotify" }
 # Pins and re-exports a matching GPUI. Never depend on `gpui` directly.
 gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "x11"] }
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 libc = "0.2"
 smallvec = "1"
 
