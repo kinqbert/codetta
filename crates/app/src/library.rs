@@ -521,9 +521,23 @@ impl Library {
             && self
                 .queue_index(index)
                 .is_some_and(|index| index >= self.added_first && queue.is_added(index));
+        let selected = self.selected == index;
+        let muted = rgb(match selected {
+            true => theme::MUTED_SELECTED,
+            false => theme::MUTED,
+        });
+        // On the page of liked songs, only one that you just removed is marked.
+        let liked = self.liked.contains(row.uri());
+        let heart = match (liked, self.page == Page::Liked) {
+            (true, false) => Some(("♥", rgb(theme::ACCENT))),
+            (false, true) => Some(("♡", muted)),
+            _ => None,
+        };
         let line = line
-            .hover(|line| line.bg(rgb(theme::HOVER)))
-            .when(self.selected == index, |line| line.bg(rgb(theme::SELECTED)))
+            .map(|line| match selected {
+                true => line.bg(rgb(theme::SELECTED)),
+                false => line.hover(|line| line.bg(rgb(theme::HOVER))),
+            })
             .on_click(cx.listener(move |library, event: &ClickEvent, window, cx| {
                 window.focus(&library.focus, cx);
                 library.select(index, cx);
@@ -541,33 +555,33 @@ impl Library {
                         false => format!("{} · {}", track.artist, track.album),
                     },
                     playing,
+                    muted,
                 ))
                 .when(wide, |line| {
                     let album = div().flex_1().min_w_0().truncate();
-                    line.child(
-                        album
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED))
-                            .child(track.album.clone()),
-                    )
+                    line.child(album.text_xs().text_color(muted).child(track.album.clone()))
                 })
                 .when(added, |line| {
-                    let tag = div().text_xs().text_color(rgb(theme::MUTED));
+                    let tag = div().text_xs().text_color(muted);
                     line.child(tag.child("added by you"))
                 })
-                .when(self.liked.contains(&track.uri), |line| {
-                    line.child(div().text_xs().text_color(rgb(theme::ACCENT)).child("♥"))
-                })
+                .children(
+                    heart.map(|(heart, color)| div().text_xs().text_color(color).child(heart)),
+                )
                 .child(
+                    // Wide enough for 59:59, so the hearts line up.
                     div()
+                        .min_w(px(36.0))
+                        .text_right()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(muted)
                         .child(clock(track.duration_ms.into())),
                 ),
             Row::Album(album) => line.child(cover_box(cover)).child(two_lines(
                 album.title.clone(),
                 album.detail.clone(),
                 false,
+                muted,
             )),
             Row::Playlist(playlist) => line
                 .pl(indent(playlist.depth))
@@ -712,7 +726,7 @@ fn indent(depth: u8) -> Pixels {
     px(12.0 + 16.0 * depth as f32)
 }
 
-fn two_lines(title: String, detail: String, accent: bool) -> Div {
+fn two_lines(title: String, detail: String, accent: bool, muted: Rgba) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -722,13 +736,7 @@ fn two_lines(title: String, detail: String, accent: bool) -> Div {
                 .when(accent, |title| title.text_color(rgb(theme::ACCENT)))
                 .child(title),
         )
-        .child(
-            div()
-                .truncate()
-                .text_xs()
-                .text_color(rgb(theme::MUTED))
-                .child(detail),
-        )
+        .child(div().truncate().text_xs().text_color(muted).child(detail))
 }
 
 pub fn cover_box(image: Option<Arc<RenderImage>>) -> Div {

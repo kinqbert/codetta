@@ -177,7 +177,7 @@ fn colored_button(
         .text_color(rgb(text))
         .child(label.to_owned())
         .when(!key.is_empty(), |button| {
-            button.child(div().opacity(0.6).child(key))
+            button.child(div().opacity(0.75).child(key))
         })
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
