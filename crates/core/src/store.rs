@@ -392,12 +392,17 @@ impl Store {
                 "SELECT {TRACK}, CASE date(at, 'unixepoch', 'localtime')
                      WHEN date('now', 'localtime') THEN 'Today'
                      WHEN date('now', 'localtime', '-1 day') THEN 'Yesterday'
-                     ELSE date(at, 'unixepoch', 'localtime') END
+                     ELSE strftime('%w %Y-%m-%d', at, 'unixepoch', 'localtime') END,
+                     strftime('%Y', 'now', 'localtime')
                  FROM play JOIN track USING (uri)
                  WHERE listened_ms >= min(30000, track.duration_ms / 2)
                  ORDER BY at DESC, play.id DESC LIMIT {HISTORY_LIMIT}"
             ))?
-            .query_map([], |row| Ok((row.get(8)?, read_track(row)?)))?
+            .query_map([], |row| {
+                let day: String = row.get(8)?;
+                let this_year: String = row.get(9)?;
+                Ok((day_name(&day, &this_year).unwrap_or(day), read_track(row)?))
+            })?
             .collect()
     }
 
@@ -582,6 +587,44 @@ fn set_meta(change: &Transaction, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Turns `1 1970-01-12` into `Monday, 12 January 1970`, without this year.
+fn day_name(day: &str, this_year: &str) -> Option<String> {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let (weekday, date) = day.split_once(' ')?;
+    let weekday = DAYS.get(weekday.parse::<usize>().ok()?)?;
+    let mut parts = date.split('-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
+    let day = day.trim_start_matches('0');
+    let year = match year == this_year {
+        true => String::new(),
+        false => format!(" {year}"),
+    };
+    Some(format!("{weekday}, {day} {month}{year}"))
+}
+
 fn read_track(row: &Row) -> Result<Track> {
     let cover: Option<Vec<u8>> = row.get(5)?;
     Ok(Track {
@@ -709,7 +752,12 @@ mod tests {
         let plays = store.recent_plays().unwrap();
         assert_eq!(plays.len(), 2);
         assert_eq!(plays[0], ("Today".into(), song(1)));
-        assert!(plays[1].0.starts_with("1970-01-1"));
+        // The exact day depends on the time zone.
+        assert!(plays[1].0.ends_with(" January 1970"), "{}", plays[1].0);
+        let day = |day, year| day_name(day, year).unwrap();
+        assert_eq!(day("6 2026-12-05", "2026"), "Saturday, 5 December");
+        assert_eq!(day("6 2026-12-05", "2027"), "Saturday, 5 December 2026");
+        assert_eq!(day_name("Today", "2026"), None);
 
         assert_eq!(store.session().unwrap(), None);
         let mut session = Session {

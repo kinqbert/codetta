@@ -6,3 +6,6 @@ pub const LINE: u32 = 0x2a2e36;
 pub const TEXT: u32 = 0xe8e6e1;
 pub const MUTED: u32 = 0x9298a3;
 pub const ACCENT: u32 = 0xf2a65a;
+pub const ACCENT_HOVER: u32 = 0xf7bb80;
+/// Around things that must stand out from what is behind them.
+pub const EDGE: u32 = 0x4a5160;

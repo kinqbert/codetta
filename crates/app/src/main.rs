@@ -32,6 +32,7 @@ codetta [options]
   --tracks N     demo tracks to generate (default 10000)
   --cover-mb N   limit for decoded covers in RAM (default 12)
   --bench SECS   scroll the demo for SECS, print a report, quit
+  --stats        show how much memory the app and its covers use
   --timing       print how long the library took to appear
   --empty        open a blank window and nothing else, to measure GPUI alone";
 
@@ -42,6 +43,7 @@ pub struct Options {
     cover_mb: usize,
     bench: Option<Duration>,
     empty: bool,
+    stats: bool,
     /// When the program started, if timing was asked for.
     timing: Option<Instant>,
 }
@@ -54,6 +56,7 @@ fn options(started: Instant) -> Result<Options, String> {
         cover_mb: 12,
         bench: None,
         empty: false,
+        stats: false,
         timing: None,
     };
     let mut args = std::env::args().skip(1);
@@ -73,6 +76,7 @@ fn options(started: Instant) -> Result<Options, String> {
             }
             "--timing" => options.timing = Some(started),
             "--empty" => options.empty = true,
+            "--stats" => options.stats = true,
             "--help" | "-h" => {
                 println!("{HELP}");
                 exit(0);

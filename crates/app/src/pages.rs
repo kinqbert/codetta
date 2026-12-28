@@ -3,7 +3,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use codetta_core::{Playlist, Row, Track, queue::Queue, store::Store};
-use codetta_spotify::{Change, Remote};
+use codetta_spotify::{Change, LibraryEvent, Remote};
 use gpui_kit::{base::input::InputState, *};
 
 use crate::{keys, library::Library};
@@ -173,6 +173,7 @@ impl Library {
         self.asked_outdated = false;
         self.play_when_loaded = false;
         self.incomplete = false;
+        self.read = false;
         self.ask_spotify(Duration::ZERO, cx);
         self.load(cx);
     }
@@ -269,6 +270,7 @@ impl Library {
             _ => local.rows,
         };
         self.incomplete = local.incomplete;
+        self.read = true;
         self.liked = local.liked;
         if let (true, false, Page::Playlist(playlist), Some(service)) = (
             local.outdated,
@@ -329,6 +331,57 @@ impl Library {
             self.play_when_loaded = false;
             self.play_page(cx);
         }
+    }
+
+    /// What to say instead of an empty list, and what to do about it.
+    pub fn empty_text(&self, cx: &App) -> Option<(String, &'static str)> {
+        if !self.rows.is_empty() || !self.read {
+            return None;
+        }
+        let syncing = self.account == LibraryEvent::Syncing;
+        let (title, text) = match &self.page {
+            Page::Search(query) if query.trim().is_empty() => (
+                "Find a song, album or artist",
+                "Your own songs come first, then the rest of Spotify.",
+            ),
+            _ if self.loading.is_some() => ("Asking Spotify…", ""),
+            Page::Search(query) => {
+                let title = format!("Nothing found for \u{201c}{}\u{201d}", query.trim());
+                return Some((title, "Check the spelling, or try fewer words."));
+            }
+            Page::Liked if self.panel(cx).is_some() => (
+                "Your Liked Songs will be here",
+                "First finish the step below.",
+            ),
+            Page::Liked | Page::Playlists if syncing => ("Loading your library…", ""),
+            Page::Liked => ("No Liked Songs yet", "Press ⇧F on any song to like it."),
+            Page::Playlists => (
+                "No playlists yet",
+                "Playlists that you make or follow in Spotify show up here.",
+            ),
+            Page::AddTo(_) => (
+                "None of your playlists can be changed",
+                "Make a playlist in Spotify, then sync with ⌘R.",
+            ),
+            Page::Playlist(_) if self.incomplete => ("Loading this playlist…", ""),
+            Page::Playlist(_) => (
+                "This playlist is empty",
+                "Press A on a song to add it to a playlist.",
+            ),
+            Page::Album { .. } | Page::Artist(_) => (
+                "Spotify sent nothing for this page",
+                "Press Esc to go back, then try again.",
+            ),
+            Page::Queue => (
+                "Nothing is next",
+                "Press E on a song to add it, or Enter to play a list from there.",
+            ),
+            Page::History => (
+                "Nothing played yet",
+                "Songs show up here once you have heard 30 seconds of them.",
+            ),
+        };
+        Some((title.into(), text))
     }
 
     /// Enter, or a double click.
@@ -707,6 +760,7 @@ mod tests {
             cover_mb: 1,
             bench: None,
             empty: false,
+            stats: false,
             timing: None,
         };
         let playback = cx.new(|cx| Playback::new(true, cx));
@@ -871,6 +925,9 @@ mod tests {
         assert_eq!(titles(&library, cx), [LIST, "Meadow", "Hollow"]);
         cx.simulate_keystrokes("end enter");
         assert_eq!(titles(&library, cx), [""; 0]);
+        library.read_with(cx, |library, cx| {
+            assert_eq!(library.empty_text(cx).unwrap().0, "Nothing is next");
+        });
         assert_eq!(current(cx), "Hollow");
         cx.simulate_keystrokes("shift-n");
         cx.run_until_parked();

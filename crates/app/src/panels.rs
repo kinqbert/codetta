@@ -36,14 +36,14 @@ impl Library {
                     "Couldn't update your library",
                     reason.clone(),
                     vec![
-                        button("sync", "Try again", "⌘R", Sync),
+                        main_button("sync", "Try again", "⌘R", Sync),
                         button("log-in", "Log in again", "L", LogIn),
                     ],
                 ));
             }
             _ => return None,
         };
-        let buttons = vec![button("log-in", label, "L", LogIn)];
+        let buttons = vec![main_button("log-in", label, "L", LogIn)];
         Some(panel(title, text.into(), buttons))
     }
 
@@ -60,7 +60,7 @@ impl Library {
                  Spotify Premium. Downloading it means you agree to Spotify's terms."
                     .into(),
                 vec![
-                    button("install", "Agree and download", "D", Install),
+                    main_button("install", "Agree and download", "D", Install),
                     button("terms", "Read the terms", "T", Terms),
                     page(),
                     choose(),
@@ -76,7 +76,10 @@ impl Library {
                 "Create a key on Spotify's site and copy it, then paste it here. \
                  It goes straight to Soloist."
                     .into(),
-                vec![button("get-key", "Get a key", "W", GetKey), key_field()],
+                vec![
+                    main_button("get-key", "Get a key", "W", GetKey),
+                    key_field(),
+                ],
             ),
             Stage::NeedsPairing => (
                 "3 of 3 · Pair with your account",
@@ -90,7 +93,7 @@ impl Library {
                 "This Soloist build has expired",
                 "Builds stop working after 90 days. Your key and pairing are kept.".into(),
                 vec![
-                    button("install", "Download the current one", "D", Install),
+                    main_button("install", "Download the current one", "D", Install),
                     page(),
                     choose(),
                 ],
@@ -99,7 +102,7 @@ impl Library {
                 "Soloist keeps stopping",
                 reason.clone(),
                 vec![
-                    button("retry", "Try again", "R", Retry),
+                    main_button("retry", "Try again", "R", Retry),
                     button("install", "Download again", "D", Install),
                     key_field(),
                     choose(),
@@ -117,7 +120,9 @@ fn panel(title: &str, text: String, buttons: Vec<Stateful<Div>>) -> Div {
         .flex()
         .flex_col()
         .gap_2()
-        .bg(rgb(theme::SELECTED))
+        .bg(rgb(theme::RAISED))
+        .border_t_1()
+        .border_color(rgb(theme::EDGE))
         .child(title.to_owned())
         .child(div().text_xs().text_color(rgb(theme::MUTED)).child(text))
         .when(!buttons.is_empty(), |panel| {
@@ -134,8 +139,26 @@ fn key_field() -> Stateful<Div> {
         .bg(rgb(theme::BACKGROUND))
 }
 
+/// The one that most people want.
+fn main_button(id: &'static str, label: &str, key: &str, action: impl Action) -> Stateful<Div> {
+    let colors = (theme::ACCENT, theme::ACCENT_HOVER, theme::BACKGROUND);
+    colored_button(id, label, key, colors, action)
+}
+
 /// Tighter without a key.
 pub fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> Stateful<Div> {
+    let colors = (theme::LINE, theme::HOVER, theme::TEXT);
+    colored_button(id, label, key, colors, action)
+}
+
+/// The colors are for the button, the button under the mouse, and its text.
+fn colored_button(
+    id: &'static str,
+    label: &str,
+    key: &str,
+    (color, hover, text): (u32, u32, u32),
+    action: impl Action,
+) -> Stateful<Div> {
     let key = keys::name(key);
     div()
         .id(id)
@@ -149,12 +172,12 @@ pub fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> 
         .text_xs()
         .rounded_sm()
         .cursor_pointer()
-        .bg(rgb(theme::LINE))
-        .hover(|button| button.bg(rgb(theme::HOVER)))
-        .text_color(rgb(theme::TEXT))
+        .bg(rgb(color))
+        .hover(move |button| button.bg(rgb(hover)))
+        .text_color(rgb(text))
         .child(label.to_owned())
         .when(!key.is_empty(), |button| {
-            button.child(div().text_color(rgb(theme::MUTED)).child(key))
+            button.child(div().opacity(0.6).child(key))
         })
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }

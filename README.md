@@ -75,6 +75,7 @@ Tests run against `fake_soloist`, a stand-in with the same flags and messages.
 
 ```sh
 cargo run --release -- --empty       # GPUI alone, read RAM in Activity Monitor
+cargo run --release -- --stats       # shows memory use in the window
 cargo run --release -- --timing      # prints how long the library took to appear
 cargo run --release -- --bench 120   # scrolls by itself, prints a report, quits
 ```

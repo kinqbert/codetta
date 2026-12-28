@@ -1,6 +1,6 @@
 //! The bar at the bottom.
 
-use codetta_core::{clock, queue::Repeat};
+use codetta_core::{Row, clock, queue::Repeat};
 use codetta_player::Status;
 use gpui_kit::{prelude::*, *};
 
@@ -31,7 +31,11 @@ impl Library {
         let playback = self.playback.read(cx);
         let (title, artist) = match &playback.track {
             Some(track) => (track.title.clone(), track.artist.clone()),
-            None => ("Nothing playing".into(), "Enter or double-click".into()),
+            None if self.rows.iter().any(|row| matches!(row, Row::Track(_))) => (
+                "Nothing playing".into(),
+                "Press Enter on a song, or double-click it".into(),
+            ),
+            None => ("Nothing playing".into(), String::new()),
         };
         let duration = playback.track.as_ref().map_or(0, |track| track.duration_ms);
         let position = playback.position();

@@ -193,6 +193,8 @@ pub struct Library {
     pub play_when_loaded: bool,
     /// Its tracks, or their details, are still on the way.
     pub incomplete: bool,
+    /// The database has answered for this page.
+    pub read: bool,
     /// The version of the queue on screen.
     pub queue_version: u64,
     /// How many of its tracks are under "Added by you".
@@ -207,6 +209,8 @@ pub struct Library {
     pub service: Option<LibraryService>,
     pub account: LibraryEvent,
     pub timing: Option<Instant>,
+    /// Show how much memory we use.
+    stats: bool,
     bench: Option<Bench>,
 }
 
@@ -285,6 +289,7 @@ impl Library {
             asked_outdated: false,
             play_when_loaded: false,
             incomplete: false,
+            read: false,
             queue_version: 0,
             added_first: 0,
             database: library_file().filter(|_| !options.demo),
@@ -292,6 +297,7 @@ impl Library {
             service,
             account,
             timing: options.timing,
+            stats: options.stats,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             focus,
@@ -572,6 +578,13 @@ impl Library {
 
     /// The same places the keys go to, for the mouse. Always one row.
     fn navigation(&self, width: Pixels) -> Div {
+        let page = &self.page;
+        let tab = |button: Stateful<Div>, here: bool| {
+            let here = here && !self.showing_keys;
+            button
+                .aria_selected(here)
+                .when(!here, |button| button.bg(rgb(theme::BACKGROUND)))
+        };
         // The keys go first: `?` lists them too.
         let key = |key: &'static str| if width < NARROW { "" } else { key };
         div()
@@ -584,11 +597,26 @@ impl Library {
             .border_b_1()
             .border_color(rgb(theme::LINE))
             .children([
-                button("liked", "Liked", key("H"), ShowLiked),
-                button("playlists", "Playlists", key("P"), ShowPlaylists),
-                button("queue", "Queue", key("Q"), ShowQueue),
-                button("history", "History", key("Y"), ShowHistory),
-                button("search", "Search", key("/"), Search),
+                tab(
+                    button("liked", "Liked", key("H"), ShowLiked),
+                    page == &Page::Liked,
+                ),
+                tab(
+                    button("playlists", "Playlists", key("P"), ShowPlaylists),
+                    matches!(page, Page::Playlists | Page::Playlist(_)),
+                ),
+                tab(
+                    button("queue", "Queue", key("Q"), ShowQueue),
+                    page == &Page::Queue,
+                ),
+                tab(
+                    button("history", "History", key("Y"), ShowHistory),
+                    page == &Page::History,
+                ),
+                tab(
+                    button("search", "Search", key("/"), Search),
+                    matches!(page, Page::Search(_)),
+                ),
             ])
     }
 
@@ -608,20 +636,35 @@ impl Library {
 
     fn status(&self, width: Pixels, cx: &App) -> Div {
         let name = match self.playback.read(cx).demo {
+            _ if self.showing_keys => "Keys".into(),
             true => "Demo library".into(),
             false => self.page.title(),
         };
         let count = self.rows.iter().filter(|row| row.selectable()).count();
         let state = match (&self.loading, &self.account) {
-            (Some(_), _) => " · loading",
-            (None, LibraryEvent::Syncing) => " · syncing",
+            (Some(_), _) => "loading",
+            (None, LibraryEvent::Syncing) => "syncing",
             _ => "",
         };
         let left = match &self.notice {
             Some(notice) => div().text_color(rgb(theme::ACCENT)).child(notice.clone()),
-            None => div().child(format!("{name} · {count}{state}")),
+            None => div()
+                .flex()
+                .gap_2()
+                .items_baseline()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(rgb(theme::TEXT))
+                        .child(name),
+                )
+                .when(!self.showing_keys && count > 0, |left| {
+                    left.child(div().flex_none().child(count.to_string()))
+                })
+                .child(div().flex_none().child(state)),
         };
-        let memory = memory::used().map_or("n/a".into(), |m| format!("{:.0} MB", mb(m)));
         div()
             .flex_none()
             .h(px(36.0))
@@ -643,9 +686,10 @@ impl Library {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .when(width >= NARROW, |right| {
+                    .when(self.stats && width >= NARROW, |right| {
+                        let memory = memory::used().map_or(0.0, mb);
                         right.child(format!(
-                            "app {memory} · {} covers, {:.1} MB",
+                            "app {memory:.0} MB · {} covers, {:.1} MB",
                             self.covers.len(),
                             mb(self.covers.bytes() as u64)
                         ))
@@ -819,16 +863,21 @@ impl Render for Library {
             .when(matches!(self.page, Page::Search(_)), |page| {
                 page.child(self.search_bar())
             })
-            .children(self.page.hint().filter(|_| !self.showing_keys).map(|hint| {
-                div()
-                    .flex_none()
-                    .px_3()
-                    .pt_2()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(theme::MUTED))
-                    .child(keys::name(hint))
-            }))
+            .children(
+                self.page
+                    .hint()
+                    .filter(|_| !self.showing_keys && !self.rows.is_empty())
+                    .map(|hint| {
+                        div()
+                            .flex_none()
+                            .px_3()
+                            .pt_2()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(keys::name(hint))
+                    }),
+            )
             .child(
                 // Only here, so its single-letter keys don't reach the search field.
                 div()
@@ -838,6 +887,22 @@ impl Render for Library {
                     .min_h_0()
                     .child(if self.showing_keys {
                         self.key_list().into_any_element()
+                    } else if let Some((title, text)) = self.empty_text(cx) {
+                        div()
+                            .size_full()
+                            .px_3()
+                            .pt_6()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(title)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(keys::name(text)),
+                            )
+                            .into_any_element()
                     } else {
                         uniform_list("rows", self.rows.len(), cx.processor(Self::rows))
                             .track_scroll(&self.scroll)
@@ -870,6 +935,7 @@ mod tests {
             cover_mb: 1,
             bench: None,
             empty: false,
+            stats: false,
             timing: None,
         };
         let playback = cx.new(|cx| Playback::new(true, cx));
