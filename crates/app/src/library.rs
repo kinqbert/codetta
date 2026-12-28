@@ -1062,14 +1062,14 @@ mod tests {
             |window, cx| Library::new(&options, playback, window, cx)
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("j j enter right space = =");
+        cx.simulate_keystrokes("j j enter right space - - - =");
         library.read_with(cx, |library, cx| {
             let playback = library.playback.read(cx);
             let track = playback.track.as_ref().unwrap();
             assert_eq!(track.uri, library.rows[2].uri());
             assert_eq!(playback.status, Status::Paused);
             assert!(playback.position() >= SEEK_STEP as u64);
-            assert_eq!(playback.volume, 50);
+            assert_eq!(playback.volume, 90);
         });
 
         // The list of keys takes over: songs can't be changed behind it.

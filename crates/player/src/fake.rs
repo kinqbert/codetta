@@ -31,7 +31,7 @@ impl Default for FakePlayer {
             sender,
             receiver,
             state: Mutex::new(State {
-                volume: 40,
+                volume: 100,
                 ..Default::default()
             }),
         };

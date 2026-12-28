@@ -114,7 +114,7 @@ fn serve(stream: TcpStream, data_dir: &Path) -> Result<(), Error> {
         status: "idle",
         ms: 0,
         at: now(),
-        volume: 40,
+        volume: 100,
         queue: VecDeque::new(),
     };
     if data_dir.join("fake-playing").exists() {

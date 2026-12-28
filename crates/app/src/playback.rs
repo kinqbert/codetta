@@ -61,6 +61,8 @@ pub struct Playback {
     pub track: Option<NowPlaying>,
     pub status: Status,
     pub volume: u8,
+    /// Set by the user in this run. A restarted player has forgotten it.
+    chosen_volume: Option<u8>,
     /// The last thing that went wrong, until the next command.
     pub message: Option<String>,
     position: Position,
@@ -113,6 +115,7 @@ impl Playback {
             track: None,
             status: Status::Idle,
             volume: 0,
+            chosen_volume: None,
             message: None,
             position: Position::default(),
             binary: None,
@@ -385,6 +388,7 @@ impl Playback {
         let volume = self.volume.saturating_add_signed(by).min(100);
         if self.send(PlayerCommand::SetVolume(volume), cx) {
             self.volume = volume;
+            self.chosen_volume = Some(volume);
         }
     }
 
@@ -517,6 +521,9 @@ impl Playback {
             PlayerEvent::LoggedIn(true) => {
                 self.stage = Stage::Ready;
                 self.build_works(cx);
+                if let (Some(volume), Some(player)) = (self.chosen_volume, &self.player) {
+                    player.send(PlayerCommand::SetVolume(volume)).ok();
+                }
                 if std::mem::take(&mut self.play_when_ready) {
                     // This asks for the player's state too, a little later.
                     self.toggle(cx);
@@ -1097,6 +1104,38 @@ mod tests {
                 .any(|sent| sent == PlayerCommand::Play(Some(song(1).uri)))
         );
         playback.read_with(cx, |playback, _| assert!(!playback.plays_when_ready()));
+    }
+
+    #[gpui_kit::test]
+    fn a_restarted_player_keeps_the_volume(cx: &mut TestAppContext) {
+        let (told, commands) = async_channel::unbounded();
+        let (sender, receiver) = async_channel::unbounded();
+        let playback = cx.new(|cx| {
+            let mut playback = Playback::new(true, cx);
+            playback.connect(Box::new(Recorder(told, receiver)), cx);
+            playback
+        });
+        let volumes = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            let mut volumes = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                if let PlayerCommand::SetVolume(volume) = command {
+                    volumes.push(volume);
+                }
+            }
+            volumes
+        };
+        // Left alone until the user changes it.
+        sender.try_send(PlayerEvent::LoggedIn(true)).unwrap();
+        sender.try_send(PlayerEvent::Volume(100)).unwrap();
+        assert!(volumes(cx).is_empty());
+        playback.update(cx, |playback, cx| playback.change_volume(-30, cx));
+        assert_eq!(volumes(cx), [70]);
+
+        let lost = PlayerEvent::Connection(Connection::Starting);
+        sender.try_send(lost).unwrap();
+        sender.try_send(PlayerEvent::LoggedIn(true)).unwrap();
+        assert_eq!(volumes(cx), [70]);
     }
 
     #[gpui_kit::test]

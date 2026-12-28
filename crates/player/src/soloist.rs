@@ -215,6 +215,8 @@ impl Supervisor {
         let mut child = process::Command::new(binary)
             .args(["--device-name", DEVICE_NAME, "--ws", "127.0.0.1:0"])
             .args(["--cache-size", CACHE_MB])
+            // Its own default is 40.
+            .args(["--initial-volume", "100"])
             .arg("--data-dir")
             .arg(data_dir)
             .arg("--cache-dir")
