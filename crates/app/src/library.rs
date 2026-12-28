@@ -1,12 +1,10 @@
 //! The main view: a status line, a virtualized track list and the player bar.
 
 use std::{
-    cell::Cell,
     collections::HashSet,
     fs,
     ops::Range,
     path::PathBuf,
-    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -186,9 +184,6 @@ pub struct Library {
     /// The player is tall, with a large cover.
     pub tall: bool,
     pub song_picture: Entity<Picture>,
-    /// Where the tall player drew its progress bar, to know what a click on it
-    /// means.
-    pub bar: Rc<Cell<Bounds<Pixels>>>,
     /// All of the biography is on screen, not just the start.
     pub more: bool,
     /// What we are waiting for Spotify to tell us.
@@ -307,7 +302,6 @@ impl Library {
             picture,
             tall: false,
             song_picture,
-            bar: Rc::default(),
             more: false,
             loading: None,
             liked: HashSet::new(),

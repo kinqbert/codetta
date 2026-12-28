@@ -1,22 +1,48 @@
-//! The player bar made taller, with a large cover.
+//! The player bar made taller, with a large cover on the right.
 
-use codetta_core::clock;
 use gpui_kit::{prelude::*, *};
 
 use crate::{
     library::{Library, TogglePlayer},
-    panels::{button, tip},
-    playback::Stage,
+    panels::tip,
     player_bar::controls,
     theme,
 };
 
 /// Quieter than the title, but readable on the brightest backdrop.
 const SOFT: u32 = 0xccc9c4;
-/// How much of the window it takes. The rest is for the list.
-const SHARE: f32 = 0.62;
-/// The two lines at the top of the window.
-const TOP: Pixels = px(72.0);
+/// From here on there is room for what comes next.
+const NEXT: Pixels = px(240.0);
+
+/// How large everything is in the tall player, for a window of some size.
+pub struct Sizes {
+    pub height: Pixels,
+    padding: Pixels,
+    cover: Pixels,
+    button: Pixels,
+    pub has_settings: bool,
+    pub has_volume: bool,
+}
+
+impl Sizes {
+    pub fn new(window: Size<Pixels>) -> Self {
+        let height = (window.height * 0.28).clamp(px(150.0), px(300.0));
+        let padding = (height * 0.08).clamp(px(12.0), px(20.0));
+        // The progress line has its own padding.
+        let cover = (height - px(8.0) - padding * 2.0).min(window.width * 0.4);
+        let button = (height * 0.15).clamp(px(28.0), px(40.0));
+        // What the cover leaves for the text and the buttons.
+        let room = window.width - cover - padding * 3.0;
+        Self {
+            height,
+            padding,
+            cover,
+            button,
+            has_settings: room >= button * 5.0,
+            has_volume: room >= button * 5.0 + px(90.0),
+        }
+    }
+}
 
 impl Library {
     /// Switches between the bar and the tall player.
@@ -34,134 +60,74 @@ impl Library {
     }
 
     pub fn tall_player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let space = window.viewport_size();
+        let sizes = Sizes::new(space);
+        let height = sizes.height;
+        let title_size = (height * 0.11).clamp(px(18.0), px(32.0));
+        let small = (title_size * 0.5).clamp(px(12.0), px(16.0));
         let playback = self.playback.read(cx);
-        let playing = playback.track.clone();
         let next = playback.queue().next().next();
         let next = next.map(|next| format!("Next: {} · {}", next.title, next.artist));
-        let position = playback.position();
-        let bottom = match (&playback.message, &playback.stage) {
-            (Some(message), _) => message.clone(),
-            (_, Stage::Starting) => "Starting Soloist…".into(),
-            _ => next.unwrap_or_default(),
-        };
-        let volume = format!("vol {}", playback.volume);
-        let track = self.playing_track(cx).cloned();
-        let artist_page = self.playing_artist(cx);
+        let next = next.filter(|_| height >= NEXT);
+        let buttons = controls(playback, sizes.button, sizes.has_settings, rgba(0xffffff88));
+        let album = self.playing_track(cx).map(|track| track.album.clone());
+        let album = album.filter(|album| !album.is_empty());
         let picture = self.song_picture.read(cx);
         let (image, backdrop) = (picture.image(), picture.backdrop());
 
-        // The cover takes what there is to give, and the text follows it.
-        let space = window.viewport_size();
-        let height = (space.height * SHARE)
-            .max(px(300.0))
-            .min(space.height - TOP);
-        let wide = space.width > height * 1.2;
-        let padding = (space.width.min(height) * 0.08).clamp(px(16.0), px(72.0));
-        let side = match wide {
-            true => (height - padding * 2.0).min(space.width * 0.42),
-            // The rest needs this much, however small the window is.
-            false => (space.width - padding * 2.0)
-                .min(height * 0.5)
-                .min(height - padding * 2.0 - px(if height >= DETAILS { 230.0 } else { 170.0 })),
-        };
-        let title_size = (side * 0.11).clamp(px(20.0), px(64.0));
-        let artist_size = (title_size * 0.55).clamp(px(14.0), px(32.0));
-        let small = (title_size * 0.28).clamp(px(12.0), px(18.0));
-        let album = track.map(|track| track.album).unwrap_or_default();
-
-        let words = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .when(!wide, |words| words.items_center().text_center())
-            .child(
-                div()
-                    .max_w_full()
-                    .text_size(title_size)
-                    .line_height(relative(1.15))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .map(|title| match wide {
-                        true => title.line_clamp(2).text_ellipsis(),
-                        false => title.truncate(),
-                    })
-                    .child(match &playing {
-                        Some(track) => track.title.clone(),
-                        None => "Nothing playing".into(),
-                    }),
-            )
-            .children(playing.as_ref().map(|track| {
-                let artist = track.artist.clone();
-                div()
-                    .max_w_full()
-                    .pt(title_size * 0.2)
-                    .flex()
-                    .text_size(artist_size)
-                    .child(match artist_page {
-                        Some(page) => self
-                            .link("artist", artist, page, None, cx)
-                            .into_any_element(),
-                        None => div().truncate().child(artist).into_any_element(),
-                    })
-            }))
-            .when(!album.is_empty() && height >= DETAILS, |words| {
-                words.child(
-                    div()
-                        .max_w_full()
-                        .truncate()
-                        .text_size((artist_size * 0.8).max(px(13.0)))
-                        .text_color(rgb(SOFT))
-                        .child(album),
-                )
-            });
-        let duration = playing.as_ref().map_or(0, |track| track.duration_ms);
         let details = div()
+            .flex_1()
             .min_w_0()
+            .h_full()
             .flex()
             .flex_col()
-            .gap(padding * 0.35)
-            .map(|details| match wide {
-                true => details.flex_1().max_w(px(900.0)),
-                false => details.w(side.max(px(240.0)).min(space.width - padding * 2.0)),
-            })
-            .child(words)
-            .when(duration > 0, |details| {
-                details.child(self.progress(duration, position, small))
-            })
+            .justify_between()
+            .child(
+                self.title_and_artist(small, SOFT, cx)
+                    .text_size(title_size)
+                    .line_height(relative(1.3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .children(album.map(|album| {
+                        div()
+                            .truncate()
+                            .text_size(small)
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(SOFT))
+                            .child(album)
+                    })),
+            )
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .gap_2()
-                    .when(!wide, |row| row.justify_center())
-                    .children(controls(
-                        self.playback.read(cx),
-                        (title_size * 0.8).clamp(px(36.0), px(56.0)),
-                        true,
-                        rgba(0xffffff88),
-                    )),
-            )
-            .when(height >= DETAILS || wide, |details| {
-                details.child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .text_size(small)
-                        .text_color(rgb(SOFT))
-                        .child(div().flex_1().min_w_0().truncate().child(bottom))
-                        .child(
-                            div()
-                                .id("volume")
-                                .flex_none()
-                                .child(volume)
-                                .tooltip(tip("Volume", "- =")),
-                        ),
-                )
-            });
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            // The first icon, not its button, lines up with the text.
+                            .child(div().ml(-sizes.button * 0.25).flex().children(buttons))
+                            .when(sizes.has_volume, |row| {
+                                row.child(self.time_and_volume(SOFT, cx))
+                            }),
+                    )
+                    .children(next.map(|next| {
+                        div()
+                            .truncate()
+                            .text_size(small)
+                            .text_color(rgb(SOFT))
+                            .child(next)
+                    })),
+            );
 
         div()
             .flex_none()
             .h(height)
             .relative()
             .overflow_hidden()
+            .flex()
+            .flex_col()
             .bg(rgb(theme::RAISED))
             .children(backdrop.map(|image| {
                 // Its edges fade out, so keep them outside.
@@ -173,116 +139,48 @@ impl Library {
                     .h(height + px(8.0))
                     .object_fit(ObjectFit::Fill)
             }))
+            .child(self.progress_line(cx))
             .child(
                 div()
-                    .absolute()
-                    .size_full()
-                    .p(padding)
-                    .flex()
-                    .when(!wide, |page| page.flex_col())
-                    .items_center()
-                    .justify_center()
-                    .gap(padding * 0.75)
-                    // Too small to be worth its place.
-                    .when(side >= px(56.0), |page| {
-                        page.child(
-                            div()
-                                .id("cover")
-                                .role(Role::Button)
-                                .aria_label("Make the player smaller")
-                                .flex_none()
-                                .size(side)
-                                .rounded_md()
-                                .bg(rgba(0xffffff14))
-                                .shadow_lg()
-                                .cursor_pointer()
-                                .tooltip(tip("Make the player smaller", "⇧V"))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(TogglePlayer), cx);
-                                })
-                                .children(image.map(|image| {
-                                    img(image)
-                                        .size_full()
-                                        .rounded_md()
-                                        .object_fit(ObjectFit::Cover)
-                                })),
-                        )
-                    })
-                    .child(details),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_2()
-                    .right_2()
-                    .child(button("smaller", "Smaller", "", TogglePlayer).bg(rgba(0x00000040))),
-            )
-    }
-
-    fn progress(&self, duration: u64, position: u64, text: Pixels) -> Div {
-        let played = position as f32 / duration.max(1) as f32;
-        let (bar, playback) = (self.bar.clone(), self.playback.clone());
-        let place = self.bar.clone();
-        div()
-            .w_full()
-            .child(
-                // Taller than it looks, so it is easy to hit.
-                div()
-                    .id("progress")
-                    .relative()
-                    .h(px(16.0))
-                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .p(sizes.padding)
                     .flex()
                     .items_center()
-                    .cursor_pointer()
-                    .on_click(move |event: &ClickEvent, _, cx| {
-                        let bar = bar.get();
-                        let x = event.position().x - bar.left();
-                        let part = (x / bar.size.width.max(px(1.0))).clamp(0.0, 1.0);
-                        playback.update(cx, |playback, cx| {
-                            playback.seek((duration as f32 * part) as u64, cx);
-                        });
-                    })
-                    .child(
-                        canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
-                            .absolute()
-                            .size_full(),
-                    )
+                    .gap(sizes.padding)
+                    .child(details)
                     .child(
                         div()
-                            .h(px(4.0))
-                            .w_full()
-                            .rounded_full()
-                            .bg(rgba(0xffffff33))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(played))
-                                    .rounded_full()
-                                    .bg(rgb(theme::ACCENT)),
-                            ),
+                            .id("cover")
+                            .role(Role::Button)
+                            .aria_label("Make the player smaller")
+                            .flex_none()
+                            .size(sizes.cover)
+                            .rounded_md()
+                            .bg(rgba(0xffffff14))
+                            .shadow_lg()
+                            .cursor_pointer()
+                            .tooltip(tip("Make the player smaller", "⇧V"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(TogglePlayer), cx);
+                            })
+                            .children(image.map(|image| {
+                                img(image)
+                                    .size_full()
+                                    .rounded_md()
+                                    .object_fit(ObjectFit::Cover)
+                            })),
                     ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .text_size(text)
-                    .text_color(rgb(SOFT))
-                    .child(clock(position))
-                    .child(clock(duration)),
             )
     }
 }
 
-/// From here on there is room for the album and what comes next.
-const DETAILS: Pixels = px(400.0);
-
 #[cfg(test)]
 mod tests {
     use codetta_core::demo;
-    use gpui_kit::{AppContext as _, Modifiers, TestAppContext, px};
+    use gpui_kit::{AppContext as _, Modifiers, TestAppContext, point, px};
 
+    use super::Sizes;
     use crate::{
         Options,
         library::{Library, bind_keys},
@@ -316,10 +214,11 @@ mod tests {
             |library: &Library, cx: &gpui_kit::App| library.song_picture.read(cx).image().is_some();
         library.read_with(cx, |library, cx| assert!(has_picture(library, cx)));
 
-        // The middle of the bar, wherever that is.
-        let bar = library.read_with(cx, |library, _| library.bar.get());
-        assert!(bar.size.width > px(100.0));
-        cx.simulate_click(bar.center(), Modifiers::default());
+        // The middle of the progress line, at the top of the player.
+        let space = cx.update(|window, _| window.viewport_size());
+        let top = space.height - Sizes::new(space).height;
+        let middle = point(space.width / 2.0, top + px(4.0));
+        cx.simulate_click(middle, Modifiers::default());
         cx.run_until_parked();
         let half = u64::from(demo::track(0).duration_ms) / 2;
         let position = playback.read_with(cx, |playback, _| playback.position());

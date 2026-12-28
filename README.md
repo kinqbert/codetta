@@ -60,7 +60,7 @@ Linux. Quit Codetta and run it again to update.
 Click an artist or album name to open its page.
 
 Click the cover in the player bar, or press Shift+V, for a taller player with a large
-cover. The same again makes it small.
+cover on the right. The same again makes it small.
 
 Media keys and the system's own player controls work too, once a song has played.
 

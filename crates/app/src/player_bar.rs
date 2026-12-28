@@ -12,6 +12,7 @@ use crate::{
     pages::Page,
     panels::tip,
     playback::{Playback, Stage},
+    song::Sizes,
     theme,
 };
 
@@ -30,66 +31,12 @@ const REPEAT_ONE: &[u8] = include_bytes!("../icons/repeat-one.svg");
 impl Library {
     pub fn player_bar(&mut self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let playback = self.playback.read(cx);
-        let (title, artist) = match &playback.track {
-            Some(track) => (track.title.clone(), track.artist.clone()),
-            None if self.rows.iter().any(|row| matches!(row, Row::Track(_))) => (
-                "Nothing playing".into(),
-                "Press Enter on a song, or double-click it".into(),
-            ),
-            None => ("Nothing playing".into(), String::new()),
-        };
-        let duration = playback.track.as_ref().map_or(0, |track| track.duration_ms);
-        let position = playback.position();
-        let played = position as f32 / duration.max(1) as f32;
-        let failed = playback.message.is_some();
-        let detail = match (&playback.message, &playback.stage) {
-            (Some(message), _) => message.clone(),
-            (None, Stage::Starting) => "Starting Soloist…".into(),
-            _ => artist.clone(),
-        };
-        let time = match (duration, playback.status) {
-            (0, _) => String::new(),
-            (_, Status::Buffering) => "Loading…".into(),
-            _ => format!("{} / {}", clock(position), clock(duration)),
-        };
-        let volume = format!("vol {}", playback.volume);
         let buttons = controls(playback, px(28.0), width >= TINY, rgb(theme::MUTED));
-        let is_artist = detail == artist;
-        let artist_page = self.playing_artist(cx).filter(|_| is_artist);
-        let detail = match artist_page {
-            Some(page) => self
-                .link("artist", detail, page, None, cx)
-                .into_any_element(),
-            None => div().truncate().child(detail).into_any_element(),
-        };
         let cover = self.cover_of_playing();
-
         div()
             .flex_none()
             .bg(rgb(theme::RAISED))
-            .child(
-                // Taller than it looks, so it is easy to hit.
-                div()
-                    .id("progress")
-                    .h(px(8.0))
-                    .w_full()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |library, event: &ClickEvent, window, cx| {
-                        // The bar is as wide as the window.
-                        let width = f32::from(window.viewport_size().width).max(1.0);
-                        let part = (f32::from(event.position().x) / width).clamp(0.0, 1.0);
-                        library.playback.update(cx, |playback, cx| {
-                            playback.seek((duration as f32 * part) as u64, cx);
-                        });
-                    }))
-                    .child(
-                        div()
-                            .h(px(2.0))
-                            .w_full()
-                            .bg(rgb(theme::LINE))
-                            .child(div().h_full().w(relative(played)).bg(rgb(theme::ACCENT))),
-                    ),
-            )
+            .child(self.progress_line(cx))
             .child(
                 div()
                     .h(px(50.0))
@@ -109,47 +56,108 @@ impl Library {
                                 window.dispatch_action(Box::new(TogglePlayer), cx);
                             }),
                     )
-                    .child(
-                        div()
-                            .id("playing")
-                            .flex_1()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .tooltip(tip("Find it on this page", "C"))
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(FindPlaying), cx);
-                            })
-                            .child(div().truncate().child(title))
-                            .child(
-                                div()
-                                    .flex()
-                                    .text_xs()
-                                    .text_color(rgb(if failed {
-                                        theme::ACCENT
-                                    } else {
-                                        theme::MUTED
-                                    }))
-                                    .child(detail),
-                            ),
-                    )
+                    .child(self.title_and_artist(px(12.0), theme::MUTED, cx).flex_1())
                     .child(div().flex_none().flex().children(buttons))
                     // The line above shows how far we are, too.
                     .when(width >= NARROW, |bar| {
-                        bar.child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_right()
-                                .text_color(rgb(theme::MUTED))
-                                .child(div().child(time))
-                                .child(
-                                    div()
-                                        .id("volume")
-                                        .child(volume)
-                                        .tooltip(tip("Volume", "- =")),
-                                ),
-                        )
+                        bar.child(self.time_and_volume(theme::MUTED, cx))
                     }),
+            )
+    }
+
+    /// How far the song is, as wide as the window. A click seeks.
+    pub fn progress_line(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let playback = self.playback.read(cx);
+        let duration = playback.track.as_ref().map_or(0, |track| track.duration_ms);
+        let played = playback.position() as f32 / duration.max(1) as f32;
+        // Taller than it looks, so it is easy to hit.
+        div()
+            .id("progress")
+            .flex_none()
+            .h(px(8.0))
+            .w_full()
+            .cursor_pointer()
+            .on_click(cx.listener(move |library, event: &ClickEvent, window, cx| {
+                let width = f32::from(window.viewport_size().width).max(1.0);
+                let part = (f32::from(event.position().x) / width).clamp(0.0, 1.0);
+                library.playback.update(cx, |playback, cx| {
+                    playback.seek((duration as f32 * part) as u64, cx);
+                });
+            }))
+            .child(
+                div()
+                    .h(px(2.0))
+                    .w_full()
+                    .bg(rgb(theme::LINE))
+                    .child(div().h_full().w(relative(played)).bg(rgb(theme::ACCENT))),
+            )
+    }
+
+    /// The title, and below it the artist or what is wrong.
+    pub fn title_and_artist(
+        &self,
+        small: Pixels,
+        quiet: u32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let playback = self.playback.read(cx);
+        let (title, artist) = match &playback.track {
+            Some(track) => (track.title.clone(), track.artist.clone()),
+            None if self.rows.iter().any(|row| matches!(row, Row::Track(_))) => (
+                "Nothing playing".into(),
+                "Press Enter on a song, or double-click it".into(),
+            ),
+            None => ("Nothing playing".into(), String::new()),
+        };
+        let failed = playback.message.is_some();
+        let detail = match (&playback.message, &playback.stage) {
+            (Some(message), _) => message.clone(),
+            (None, Stage::Starting) => "Starting Soloist…".into(),
+            _ => artist.clone(),
+        };
+        let is_artist = detail == artist;
+        let detail = match self.playing_artist(cx).filter(|_| is_artist) {
+            Some(page) => self
+                .link("artist", detail, page, None, cx)
+                .into_any_element(),
+            None => div().truncate().child(detail).into_any_element(),
+        };
+        div()
+            .id("playing")
+            .min_w_0()
+            .cursor_pointer()
+            .tooltip(tip("Find it on this page", "C"))
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(FindPlaying), cx))
+            .child(div().truncate().child(title))
+            .child(
+                div()
+                    .flex()
+                    .text_size(small)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(if failed { theme::ACCENT } else { quiet }))
+                    .child(detail),
+            )
+    }
+
+    pub fn time_and_volume(&self, color: u32, cx: &App) -> Div {
+        let playback = self.playback.read(cx);
+        let duration = playback.track.as_ref().map_or(0, |track| track.duration_ms);
+        let time = match (duration, playback.status) {
+            (0, _) => String::new(),
+            (_, Status::Buffering) => "Loading…".into(),
+            _ => format!("{} / {}", clock(playback.position()), clock(duration)),
+        };
+        div()
+            .flex_none()
+            .text_xs()
+            .text_right()
+            .text_color(rgb(color))
+            .child(div().child(time))
+            .child(
+                div()
+                    .id("volume")
+                    .child(format!("vol {}", playback.volume))
+                    .tooltip(tip("Volume", "- =")),
             )
     }
 
@@ -166,18 +174,23 @@ impl Library {
         (!uri.is_empty()).then(|| Page::Artist(uri.clone()))
     }
 
-    /// Shows a setting that has no room in the player bar.
+    /// Shows a setting that has no room in the player.
     pub fn tell(&mut self, setting: Setting, window: &Window, cx: &mut Context<Self>) {
-        let width = window.viewport_size().width;
-        let playback = self.playback.read(cx);
-        let (hidden_below, notice) = match setting {
-            Setting::Shuffle => (TINY, shuffle_label(playback).into()),
-            Setting::Repeat => (TINY, repeat_label(playback).into()),
-            Setting::Volume => (NARROW, format!("Volume {}", playback.volume)),
+        let space = window.viewport_size();
+        let (has_settings, has_volume) = match self.is_tall(cx) {
+            true => {
+                let sizes = Sizes::new(space);
+                (sizes.has_settings, sizes.has_volume)
+            }
+            false => (space.width >= TINY, space.width >= NARROW),
         };
-        // The tall player always shows these two.
-        let shown = self.is_tall(cx) && !matches!(setting, Setting::Volume);
-        if width < hidden_below && !shown {
+        let playback = self.playback.read(cx);
+        let (shown, notice) = match setting {
+            Setting::Shuffle => (has_settings, shuffle_label(playback).into()),
+            Setting::Repeat => (has_settings, repeat_label(playback).into()),
+            Setting::Volume => (has_volume, format!("Volume {}", playback.volume)),
+        };
+        if !shown {
             self.show_notice(notice, cx);
         }
     }

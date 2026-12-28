@@ -7,13 +7,14 @@ use crate::{
     library::{Library, NARROW, PlayPage, ToggleAbout},
     pages::Page,
     panels::{button, main_button},
+    song::Sizes,
     theme,
 };
 
 /// Below this, the list needs the room more than a biography does.
 const SHORT: Pixels = px(560.0);
-/// Room for this and a few rows, next to a tall player.
-const TALL: Pixels = px(900.0);
+/// Below this, a tall player leaves the list no room for a header.
+const TINY: Pixels = px(300.0);
 
 impl Library {
     pub fn header(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
@@ -24,12 +25,15 @@ impl Library {
             (title, _) => title,
         };
         let space = window.viewport_size();
-        // Under a tall player, the list comes first.
-        let tall = self.is_tall(cx);
-        if tall && space.height < TALL {
+        // As if the window were that much shorter.
+        let height = match self.is_tall(cx) {
+            true => space.height - Sizes::new(space).height + px(58.0),
+            false => space.height,
+        };
+        if self.is_tall(cx) && height < TINY {
             return None;
         }
-        let small = space.width < NARROW || space.height < SHORT;
+        let small = space.width < NARROW || height < SHORT;
         let round = matches!(self.page, Page::Artist(_));
         let image = self.picture.read(cx).image();
         let artist = header.artist.clone();
@@ -78,7 +82,7 @@ impl Library {
                     .when(self.has_tracks(), |buttons| {
                         buttons.child(main_button("play-page", "Play", "", PlayPage).px_3())
                     })
-                    .when(about && !tall, |buttons| {
+                    .when(about, |buttons| {
                         let label = if self.more { "Less" } else { "More" };
                         buttons.child(button("about", label, "M", ToggleAbout))
                     }),
@@ -112,10 +116,9 @@ impl Library {
                         )
                         .child(details),
                 )
-                .when(
-                    about && !tall && (self.more || space.height >= SHORT),
-                    |page| page.child(self.about(header, space.height)),
-                ),
+                .when(about && (self.more || height >= SHORT), |page| {
+                    page.child(self.about(header, height))
+                }),
         )
     }
 
