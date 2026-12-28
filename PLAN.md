@@ -199,7 +199,7 @@ Each milestone ends with something that runs. Do not start the next until its "d
 
 - [x] An app-owned queue: hold the queue in `core` and hand Soloist the next track 20 seconds before the current one ends. This replaced context playback, because Soloist can't start a playlist from a given track
 - [x] Reorder, remove, play next
-- [ ] Check gapless playback and late queue changes
+- [x] Check gapless playback and late queue changes
 
 **Done when:** editing the queue works and track changes have no audible gap. If gaps can't be avoided, keep context playback as the default.
 

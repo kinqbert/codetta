@@ -119,7 +119,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("p", ShowPlaylists, context),
         KeyBinding::new("b", OpenAlbum, context),
         KeyBinding::new("i", OpenArtist, context),
-        KeyBinding::new("f", ToggleLiked, context),
+        KeyBinding::new("shift-f", ToggleLiked, context),
         KeyBinding::new("a", AddTo, context),
         KeyBinding::new("x", Remove, context),
         KeyBinding::new("n", Next, context),

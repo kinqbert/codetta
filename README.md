@@ -30,7 +30,7 @@ the development packages listed in `.github/workflows/ci.yml`.
 | `h`, `p`                                 | Liked Songs, playlists                           |
 | `/`, Cmd+F or Ctrl+F                     | Search. Down or Enter moves to the results       |
 | `b`, `i`                                 | Go to the song's album, artist                   |
-| `f`                                      | Like or unlike                                   |
+| Shift+F                                  | Like or unlike                                   |
 | `a`                                      | Add to a playlist                                |
 | `n`, Shift+N                             | Next, previous                                   |
 | `q`                                      | The queue                                        |
