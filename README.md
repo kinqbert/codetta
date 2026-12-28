@@ -24,14 +24,19 @@ the development packages listed in `.github/workflows/ci.yml`.
 | Key                                      | Does                                             |
 | ---------------------------------------- | ------------------------------------------------ |
 | `j` `k`, arrows, Page Up/Down, Home/End  | Move                                             |
-| Enter                                    | Play the song, or open the playlist or album     |
+| Enter                                    | Play from this song on, or open what is selected |
 | Shift+Enter                              | Play the whole playlist, album or artist         |
 | Esc, Backspace                           | Go back                                          |
 | `h`, `p`                                 | Liked Songs, playlists                           |
 | `/`, Cmd+F or Ctrl+F                     | Search. Down or Enter moves to the results       |
 | `b`, `i`                                 | Go to the song's album, artist                   |
 | `f`                                      | Like or unlike                                   |
-| `a`, `x`                                 | Add to a playlist, remove from the open playlist |
+| `a`                                      | Add to a playlist                                |
+| `n`, Shift+N                             | Next, previous                                   |
+| `q`                                      | The queue                                        |
+| `e`, Shift+E                             | Add to the queue, play next                      |
+| Shift+J/K, Shift+up/down                 | Move a song in the queue                         |
+| `x`                                      | Remove from the open playlist or the queue       |
 | Space, left/right, `-` `=`               | Pause, seek, volume                              |
 | Cmd+R or Ctrl+R, Cmd+Q or Ctrl+Q         | Sync, quit                                       |
 

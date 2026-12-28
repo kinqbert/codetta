@@ -102,6 +102,24 @@ fn plays_pauses_seeks_and_stops_with_the_app() {
 }
 
 #[test]
+fn plays_what_was_enqueued() {
+    let setup = Setup::new("queue");
+    let (player, events) = setup.start();
+    wait(&events, PlayerEvent::LoggedIn(true));
+    for command in [
+        PlayerCommand::Play(Some("spotify:track:one".into())),
+        PlayerCommand::Enqueue("spotify:track:two".into()),
+        PlayerCommand::Next,
+    ] {
+        player.send(command).unwrap();
+    }
+    wait_for(&events, |event| match event {
+        PlayerEvent::Track(Some(track)) => (track.uri == "spotify:track:two").then_some(()),
+        _ => None,
+    });
+}
+
+#[test]
 fn recovers_when_soloist_is_killed() {
     let setup = Setup::new("killed");
     let (player, events) = setup.start();

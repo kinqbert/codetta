@@ -6,6 +6,7 @@
 //! when that file is deleted.
 
 use std::{
+    collections::VecDeque,
     fs,
     io::stdin,
     net::{TcpListener, TcpStream},
@@ -64,6 +65,7 @@ struct Playback {
     ms: u64,
     at: u64,
     volume: u64,
+    queue: VecDeque<String>,
 }
 
 impl Playback {
@@ -113,6 +115,7 @@ fn serve(stream: TcpStream, data_dir: &Path) -> Result<(), Error> {
         ms: 0,
         at: now(),
         volume: 40,
+        queue: VecDeque::new(),
     };
     let mut logged_in = !data_dir.join("fake-logged-out").exists();
     send(
@@ -158,6 +161,14 @@ fn serve(stream: TcpStream, data_dir: &Path) -> Result<(), Error> {
             }
             "seek" => playback.ms = message["position_ms"].as_u64().unwrap(),
             "set_volume" => playback.volume = message["volume"].as_u64().unwrap(),
+            "add_to_queue" => {
+                let uri = message["uri"].as_str().unwrap().to_owned();
+                playback.queue.push_back(uri);
+            }
+            "skip_next" => {
+                playback.uri = playback.queue.pop_front().unwrap_or_default();
+                playback.ms = 0;
+            }
             "get_state" => {}
             other => {
                 let error = format!("unknown command {other}");

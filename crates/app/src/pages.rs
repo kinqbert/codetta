@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, time::Duration};
 
-use codetta_core::{Playlist, Row, Track, store::Store};
+use codetta_core::{Playlist, Row, Track, queue::Queue, store::Store};
 use codetta_spotify::{Change, Remote};
 use gpui_kit::{base::input::InputState, *};
 
@@ -26,6 +26,7 @@ pub enum Page {
     /// Its name comes with the answer: tracks only have all artists in one text.
     Artist(String),
     Search(String),
+    Queue,
 }
 
 impl Page {
@@ -38,6 +39,7 @@ impl Page {
             Page::Album { name, .. } => name.clone(),
             Page::Artist(_) => "Artist".into(),
             Page::Search(_) => "Search".into(),
+            Page::Queue => "Queue".into(),
         }
     }
 
@@ -50,16 +52,6 @@ impl Page {
             _ => None,
         }
     }
-
-    /// What to send to the player to play all of it.
-    fn context(&self) -> Option<(&str, &str)> {
-        match self {
-            Page::Playlist(playlist) => Some((&playlist.uri, &playlist.name)),
-            Page::Album { uri, name } => Some((uri, name)),
-            Page::Artist(uri) => Some((uri, "Artist")),
-            _ => None,
-        }
-    }
 }
 
 /// What the database knows about a page.
@@ -68,6 +60,8 @@ pub struct Local {
     liked: HashSet<String>,
     /// A playlist whose tracks were not saved yet, or changed since.
     outdated: bool,
+    /// Some of its tracks can't be shown yet.
+    incomplete: bool,
 }
 
 fn read(store: &Store, page: &Page) -> Option<Local> {
@@ -82,14 +76,16 @@ fn read(store: &Store, page: &Page) -> Option<Local> {
         }
         Page::Playlist(playlist) => tracks(store.playlist_tracks(&playlist.uri).ok()?),
         Page::Search(query) => tracks(store.search(query).ok()?),
-        Page::Album { .. } | Page::Artist(_) => Vec::new(),
+        Page::Album { .. } | Page::Artist(_) | Page::Queue => Vec::new(),
     };
     let outdated = match page {
         Page::Playlist(playlist) => store.outdated_playlists().ok()?.contains(&playlist.uri),
         _ => false,
     };
+    let incomplete = matches!(page, Page::Playlist(_)) && !store.without_details().ok()?.is_empty();
     Some(Local {
         rows,
+        incomplete: incomplete || outdated,
         liked: store.liked_uris().ok()?,
         outdated,
     })
@@ -147,6 +143,8 @@ impl Library {
         self.remote = Vec::new();
         self.rows = Vec::new();
         self.asked_outdated = false;
+        self.play_when_loaded = false;
+        self.incomplete = false;
         self.ask_spotify(Duration::ZERO, cx);
         self.load(cx);
     }
@@ -238,7 +236,11 @@ impl Library {
     }
 
     fn show(&mut self, local: Local, cx: &mut Context<Self>) {
-        self.local = local.rows;
+        self.local = match self.page {
+            Page::Queue => self.queued(cx),
+            _ => local.rows,
+        };
+        self.incomplete = local.incomplete;
         self.liked = local.liked;
         if let (true, false, Page::Playlist(playlist), Some(service)) = (
             local.outdated,
@@ -295,6 +297,10 @@ impl Library {
         }
         self.rows = rows;
         self.find_playing_cover(cx);
+        if self.play_when_loaded && !self.incomplete && self.loading.is_none() {
+            self.play_when_loaded = false;
+            self.play_from(0, cx);
+        }
     }
 
     /// Enter, or a double click.
@@ -318,24 +324,127 @@ impl Library {
                 let (uri, name) = (album.uri, album.title);
                 self.open_page(Page::Album { uri, name }, cx);
             }
-            (Row::Track(track), _) => self.play_track(&track, cx),
+            (Row::Track(_), Page::Queue) => {
+                let index = self.selected;
+                self.playback
+                    .update(cx, |playback, cx| playback.jump(index, cx));
+            }
+            // The other results are not a list anyone wants to hear.
+            (Row::Track(track), Page::Search(_)) => {
+                self.playback
+                    .update(cx, |playback, cx| playback.play(vec![track], 0, cx));
+            }
+            (Row::Track(_), _) => self.play_from(self.selected, cx),
             _ => {}
         }
     }
 
-    /// Plays a whole playlist, album or artist: the selected one, or else the
-    /// one we are in.
-    pub fn play_all(&mut self, cx: &mut Context<Self>) {
-        let context = match self.rows.get(self.selected) {
-            Some(Row::Playlist(playlist)) if !playlist.folder => {
-                Some((&*playlist.uri, &*playlist.name))
+    /// Plays the tracks on this page, from the given row on.
+    fn play_from(&mut self, row: usize, cx: &mut Context<Self>) {
+        let mut tracks = Vec::new();
+        let mut index = 0;
+        for (at, row_here) in self.rows.iter().enumerate() {
+            if at == row {
+                index = tracks.len();
             }
-            Some(Row::Album(album)) => Some((&*album.uri, &*album.title)),
-            _ => self.page.context(),
-        };
-        if let Some((uri, name)) = context.map(|(uri, name)| (uri.to_owned(), name.to_owned())) {
-            self.play_context(uri, name, cx);
+            if let Row::Track(track) = row_here {
+                tracks.push(track.clone());
+            }
         }
+        self.playback
+            .update(cx, |playback, cx| playback.play(tracks, index, cx));
+    }
+
+    /// Plays the selected playlist or album, or else the page we are on.
+    pub fn play_all(&mut self, cx: &mut Context<Self>) {
+        let page = match (self.rows.get(self.selected).cloned(), &self.page) {
+            (_, Page::AddTo(_)) => return,
+            (Some(Row::Playlist(playlist)), _) if !playlist.folder => Page::Playlist(playlist),
+            (Some(Row::Album(album)), _) => Page::Album {
+                uri: album.uri,
+                name: album.title,
+            },
+            (_, Page::Queue | Page::Search(_) | Page::Playlists) => return,
+            _ => return self.play_from(0, cx),
+        };
+        self.open_page(page, cx);
+        self.play_when_loaded = true;
+    }
+
+    // The queue
+
+    pub fn show_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.open_page(Page::Queue, cx);
+    }
+
+    fn queued(&mut self, cx: &App) -> Vec<Row> {
+        let queue = self.playback.read(cx).queue();
+        self.queue_version = queue.version();
+        queue.next().cloned().map(Row::Track).collect()
+    }
+
+    /// Keeps the queue page current. Cheap when nothing changed, because this
+    /// runs whenever the player does anything.
+    pub fn queue_changed(&mut self, cx: &mut Context<Self>) {
+        let version = self.playback.read(cx).queue().version();
+        if self.page == Page::Queue && self.queue_version != version {
+            self.local = self.queued(cx);
+            self.combine(cx);
+        }
+    }
+
+    pub fn enqueue(&mut self, next: bool, cx: &mut Context<Self>) {
+        let Some(track) = self.selected_track().cloned() else {
+            return;
+        };
+        let notice = match next {
+            true => format!("Next: {}", track.title),
+            false => format!("Added to queue: {}", track.title),
+        };
+        self.playback.update(cx, |playback, cx| {
+            let add = |queue: &mut Queue| match next {
+                true => queue.play_next(track),
+                false => queue.add(track),
+            };
+            playback.edit_queue(add, cx);
+        });
+        self.show_notice(notice, cx);
+    }
+
+    pub fn move_in_queue(&mut self, up: bool, cx: &mut Context<Self>) {
+        let from = self.selected;
+        let to = if up {
+            from.checked_sub(1)
+        } else {
+            Some(from + 1)
+        };
+        if let (Page::Queue, Some(to)) = (&self.page, to) {
+            self.edit_queue(cx, |queue| if queue.swap(from, to) { to } else { from });
+        }
+    }
+
+    pub fn remove(&mut self, cx: &mut Context<Self>) {
+        let index = self.selected;
+        match self.page {
+            Page::Queue if index < self.rows.len() => self.edit_queue(cx, |queue| {
+                queue.remove(index);
+                index
+            }),
+            _ => self.remove_from_playlist(cx),
+        }
+    }
+
+    /// Changes the queue while it is on screen. `edit` returns what to select.
+    fn edit_queue(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Queue) -> usize) {
+        let mut selected = 0;
+        self.playback.update(cx, |playback, cx| {
+            playback.edit_queue(|queue| selected = edit(queue), cx);
+        });
+        // Before `queue_changed` runs, which would look for the old selection.
+        self.local = self.queued(cx);
+        self.rows = self.local.clone();
+        self.select(selected, cx);
     }
 
     pub fn open_album(&mut self, cx: &mut Context<Self>) {
@@ -381,7 +490,7 @@ impl Library {
         }
     }
 
-    pub fn remove_from_playlist(&mut self, cx: &mut Context<Self>) {
+    fn remove_from_playlist(&mut self, cx: &mut Context<Self>) {
         let (Page::Playlist(playlist), Some(track)) = (&self.page, self.selected_track()) else {
             return;
         };
@@ -615,6 +724,47 @@ mod tests {
         });
         cx.run_until_parked();
         library.read_with(cx, |library, _| assert_eq!(library.selected, 4));
+    }
+
+    #[gpui_kit::test]
+    fn plays_a_list_and_edits_the_queue(cx: &mut TestAppContext) {
+        let (library, cx) = open("queue", cx);
+        let current = |cx: &mut VisualTestContext| {
+            library.read_with(cx, |library, cx| {
+                let current = library.playback.read(cx).queue().current();
+                current.unwrap().title.clone()
+            })
+        };
+        // The whole playlist, from outside it.
+        cx.simulate_keystrokes("p");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        assert_eq!(current(cx), "Harbour");
+        cx.simulate_keystrokes("q");
+        assert_eq!(titles(&library, cx), ["Hollow", "Meadow"]);
+
+        cx.simulate_keystrokes("shift-j");
+        assert_eq!(titles(&library, cx), ["Meadow", "Hollow"]);
+        library.read_with(cx, |library, _| assert_eq!(library.selected, 1));
+        cx.simulate_keystrokes("shift-j shift-e k k");
+        assert_eq!(titles(&library, cx), ["Hollow", "Meadow", "Hollow"]);
+        cx.simulate_keystrokes("x");
+        assert_eq!(titles(&library, cx), ["Meadow", "Hollow"]);
+        cx.simulate_keystrokes("j enter");
+        assert_eq!(titles(&library, cx), [""; 0]);
+        assert_eq!(current(cx), "Hollow");
+        cx.simulate_keystrokes("shift-n");
+        cx.run_until_parked();
+        assert_eq!(current(cx), "Meadow");
+        cx.simulate_keystrokes("n");
+        cx.run_until_parked();
+        assert_eq!(current(cx), "Hollow");
+        library.update(cx, |library, cx| {
+            library
+                .playback
+                .update(cx, |playback, cx| playback.toggle(cx));
+        });
     }
 
     #[gpui_kit::test]

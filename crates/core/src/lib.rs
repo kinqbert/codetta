@@ -2,6 +2,7 @@
 
 pub mod demo;
 pub mod lru;
+pub mod queue;
 pub mod store;
 pub mod sync;
 

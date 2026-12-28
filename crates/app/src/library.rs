@@ -9,8 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use codetta_core::{CoverId, Row, Track, clock};
-use codetta_player::{NowPlaying, soloist};
+use codetta_core::{CoverId, Row, clock};
+use codetta_player::soloist;
 use codetta_spotify::{CoverLoader, LibraryEvent, LibraryService, Remote};
 use gpui_kit::{
     base::input::{Input, InputEvent, InputState},
@@ -72,7 +72,14 @@ actions!(
         OpenArtist,
         ToggleLiked,
         AddTo,
-        Remove
+        Remove,
+        Next,
+        Previous,
+        ShowQueue,
+        AddToQueue,
+        PlayNext,
+        MoveUp,
+        MoveDown
     ]
 );
 
@@ -115,6 +122,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f", ToggleLiked, context),
         KeyBinding::new("a", AddTo, context),
         KeyBinding::new("x", Remove, context),
+        KeyBinding::new("n", Next, context),
+        KeyBinding::new("shift-n", Previous, context),
+        KeyBinding::new("q", ShowQueue, context),
+        KeyBinding::new("e", AddToQueue, context),
+        KeyBinding::new("shift-e", PlayNext, context),
+        KeyBinding::new("shift-up", MoveUp, context),
+        KeyBinding::new("shift-k", MoveUp, context),
+        KeyBinding::new("shift-down", MoveDown, context),
+        KeyBinding::new("shift-j", MoveDown, context),
         // From the search field into the results, and out of it.
         KeyBinding::new("down", FocusList, Some("Search > Input")),
         KeyBinding::new("escape", Back, Some("Search > Input")),
@@ -144,6 +160,12 @@ pub struct Library {
     pub asking: Option<Task<()>>,
     /// Asked for this playlist's tracks already.
     pub asked_outdated: bool,
+    /// Play this page once it is all there.
+    pub play_when_loaded: bool,
+    /// Its tracks, or their details, are still on the way.
+    pub incomplete: bool,
+    /// The version of the queue on screen.
+    pub queue_version: u64,
     /// `None` in demo mode.
     pub database: Option<PathBuf>,
     pub covers: Covers,
@@ -167,6 +189,7 @@ impl Library {
         let playback = cx.new(|cx| Playback::new(options.demo, cx));
         cx.observe(&playback, |this, _, cx| {
             this.find_playing_cover(cx);
+            this.queue_changed(cx);
             cx.notify();
         })
         .detach();
@@ -223,6 +246,9 @@ impl Library {
             reading: None,
             asking: None,
             asked_outdated: false,
+            play_when_loaded: false,
+            incomplete: false,
+            queue_version: 0,
             database: database().filter(|_| !options.demo),
             playing_cover: (None, None),
             service,
@@ -252,7 +278,11 @@ impl Library {
 
     /// Looks for the playing track's cover, unless we have it already.
     pub fn find_playing_cover(&mut self, cx: &App) {
-        let playing = self.playback.read(cx).track.as_ref();
+        let playing = self.playback.read(cx).queue().current();
+        if let Some(track) = playing.filter(|track| track.cover.is_some()) {
+            self.playing_cover = (Some(track.uri.clone()), track.cover);
+            return;
+        }
         let uri = playing.map(|track| track.uri.as_str());
         let same = uri == self.playing_cover.0.as_deref();
         if same && self.playing_cover.1.is_some() {
@@ -309,32 +339,6 @@ impl Library {
     fn page_rows(&self) -> usize {
         let height = f32::from(self.scroll.0.borrow().base_handle.bounds().size.height);
         ((height / ROW) as usize).saturating_sub(1).max(1)
-    }
-
-    pub fn play_track(&mut self, track: &Track, cx: &mut Context<Self>) {
-        self.playing_cover = (Some(track.uri.clone()), track.cover);
-        self.playback.update(cx, |playback, cx| {
-            let track = NowPlaying {
-                uri: track.uri.clone(),
-                title: track.title.clone(),
-                artist: track.artist.clone(),
-                duration_ms: track.duration_ms as u64,
-            };
-            playback.play(track, cx);
-        });
-    }
-
-    /// The player tells us which track it starts with.
-    pub fn play_context(&mut self, uri: String, title: String, cx: &mut Context<Self>) {
-        self.playback.update(cx, |playback, cx| {
-            let context = NowPlaying {
-                uri,
-                title,
-                artist: String::new(),
-                duration_ms: 0,
-            };
-            playback.play(context, cx);
-        });
     }
 
     /// An action handler that goes straight to playback.
@@ -441,7 +445,7 @@ impl Library {
                 .child(name.clone());
         }
 
-        let playing = self.playback.read(cx).track.as_ref();
+        let playing = self.playback.read(cx).queue().current();
         let playing = playing.is_some_and(|playing| playing.uri == row.uri());
         let line = line
             .hover(|line| line.bg(rgb(theme::HOVER)))
@@ -489,6 +493,7 @@ impl Library {
             .px_3()
             .py_1()
             .flex()
+            .flex_wrap()
             .gap_2()
             .border_b_1()
             .border_color(rgb(theme::LINE))
@@ -497,6 +502,7 @@ impl Library {
             })
             .child(button("liked", "Liked", "H", ShowLiked))
             .child(button("playlists", "Playlists", "P", ShowPlaylists))
+            .child(button("queue", "Queue", "Q", ShowQueue))
             .child(button("search", "Search", "/", Search))
     }
 
@@ -677,7 +683,14 @@ impl Render for Library {
             .on_action(cx.listener(|this, _: &OpenArtist, _, cx| this.open_artist(cx)))
             .on_action(cx.listener(|this, _: &ToggleLiked, _, cx| this.toggle_liked(cx)))
             .on_action(cx.listener(|this, _: &AddTo, _, cx| this.add_to(cx)))
-            .on_action(cx.listener(|this, _: &Remove, _, cx| this.remove_from_playlist(cx)))
+            .on_action(cx.listener(|this, _: &Remove, _, cx| this.remove(cx)))
+            .on_action(self.control(cx, |playback, _: &Next, cx| playback.next(cx)))
+            .on_action(self.control(cx, |playback, _: &Previous, cx| playback.previous(cx)))
+            .on_action(cx.listener(|this, _: &ShowQueue, window, cx| this.show_queue(window, cx)))
+            .on_action(cx.listener(|this, _: &AddToQueue, _, cx| this.enqueue(false, cx)))
+            .on_action(cx.listener(|this, _: &PlayNext, _, cx| this.enqueue(true, cx)))
+            .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_in_queue(true, cx)))
+            .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_in_queue(false, cx)))
             .child(self.status(cx))
             .when(self.database.is_some(), |page| {
                 page.child(self.navigation())

@@ -26,6 +26,9 @@ pub enum PlayerCommand {
     /// Starts a Spotify URI, or resumes when there is none.
     Play(Option<String>),
     Pause,
+    Next,
+    /// Plays this track after the current one, and after others added before.
+    Enqueue(String),
     /// Milliseconds from the start.
     Seek(u64),
     /// 0 to 100.

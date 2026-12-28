@@ -3,6 +3,10 @@
 
 use std::{fs, io, path::PathBuf, time::Duration};
 
+use codetta_core::{
+    Track,
+    queue::{Queue, Step},
+};
 use codetta_player::{
     Connection, FakePlayer, NowPlaying, Player, PlayerCommand, PlayerEvent, Position,
     SoloistPlayer, Status,
@@ -16,6 +20,11 @@ use crate::paths::{cache_dir, data_dir};
 /// Soloist only confirms that it received a command. Ask for the real state
 /// this long after the last one, in case nothing came of it.
 const CHECK_AFTER: Duration = Duration::from_secs(2);
+/// Give the player the next track this long before the current one ends: enough
+/// to load it, and until then the queue can still change freely.
+const HAND_OVER: Duration = Duration::from_secs(20);
+/// Going back this far into a track, in milliseconds, restarts it instead.
+const RESTART_AFTER: u64 = 3_000;
 const TICK: Duration = Duration::from_millis(500);
 /// How often to see whether an update is due or waiting. Checks are weekly.
 const UPDATE_TICK: Duration = Duration::from_secs(6 * 60 * 60);
@@ -52,6 +61,8 @@ pub struct Playback {
     listener: Option<Task<()>>,
     check: Option<Task<()>>,
     ticker: Option<Task<()>>,
+    queue: Queue,
+    hand_over: Option<Task<()>>,
     installer: Option<Installer>,
     updater: Option<Task<()>>,
     /// A download is running.
@@ -80,6 +91,8 @@ impl Playback {
             listener: None,
             check: None,
             ticker: None,
+            queue: Queue::default(),
+            hand_over: None,
             installer: data_dir().map(|dir| Installer::new(dir.join("soloist-app"))),
             updater: None,
             fetching: false,
@@ -115,11 +128,98 @@ impl Playback {
 
     // Playback
 
-    pub fn play(&mut self, track: NowPlaying, cx: &mut Context<Self>) {
-        if self.send(PlayerCommand::Play(Some(track.uri.clone())), cx) {
-            self.track = Some(track);
+    /// Plays a list from the given track on.
+    pub fn play(&mut self, tracks: Vec<Track>, index: usize, cx: &mut Context<Self>) {
+        if self.stage == Stage::Ready {
+            let step = self.queue.start(tracks, index);
+            self.follow(step, cx);
+        }
+    }
+
+    pub fn next(&mut self, cx: &mut Context<Self>) {
+        if self.stage == Stage::Ready {
+            // With nothing of ours left, Spotify has its own ideas.
+            let step = self.queue.skip().unwrap_or(Step::Skip);
+            self.follow(Some(step), cx);
+        }
+    }
+
+    /// Back to the start, or to the previous track if we are there already.
+    pub fn previous(&mut self, cx: &mut Context<Self>) {
+        if self.stage != Stage::Ready {
+            return;
+        }
+        if self.position() < RESTART_AFTER
+            && let Some(step) = self.queue.back()
+        {
+            return self.follow(Some(step), cx);
+        }
+        self.seek(0, cx);
+    }
+
+    /// Plays a track from the queue now.
+    pub fn jump(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.stage == Stage::Ready {
+            let step = self.queue.jump(index);
+            self.follow(step, cx);
+        }
+    }
+
+    pub fn edit_queue(&mut self, edit: impl FnOnce(&mut Queue), cx: &mut Context<Self>) {
+        edit(&mut self.queue);
+        self.plan_hand_over(cx);
+        cx.notify();
+    }
+
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    fn follow(&mut self, step: Option<Step>, cx: &mut Context<Self>) {
+        let sent = match step {
+            None => return,
+            Some(Step::Skip) => self.send(PlayerCommand::Next, cx),
+            Some(Step::Play(uri)) => {
+                let sent = self.send(PlayerCommand::Play(Some(uri)), cx);
+                if sent {
+                    self.track = self.queue.current().map(now_playing);
+                }
+                sent
+            }
+        };
+        if sent {
             self.position = Position::now(0, 0.0);
             self.set_status(Status::Buffering, cx);
+        }
+        self.plan_hand_over(cx);
+    }
+
+    /// Gives the player the next track, or waits until it is time to.
+    fn plan_hand_over(&mut self, cx: &mut Context<Self>) {
+        // Dropping the old plan cancels it.
+        self.hand_over = None;
+        let Some(track) = &self.track else { return };
+        if self.status != Status::Playing || track.duration_ms == 0 {
+            return;
+        }
+        let left = Duration::from_millis(track.duration_ms.saturating_sub(self.position()));
+        let wait = left.saturating_sub(HAND_OVER);
+        if wait.is_zero() {
+            return self.hand_over_now(cx);
+        }
+        if self.queue.next().next().is_some() {
+            self.hand_over = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |this, cx| this.hand_over_now(cx)).ok();
+            }));
+        }
+    }
+
+    fn hand_over_now(&mut self, cx: &mut Context<Self>) {
+        if self.stage == Stage::Ready
+            && let Some(uri) = self.queue.hand_over()
+        {
+            self.send(PlayerCommand::Enqueue(uri), cx);
         }
     }
 
@@ -200,6 +300,7 @@ impl Playback {
     fn receive(&mut self, event: PlayerEvent, cx: &mut Context<Self>) {
         match event {
             PlayerEvent::Connection(connection) => {
+                self.queue.player_lost();
                 match connection {
                     // Logged in or not: the next event says.
                     Connection::Starting | Connection::Connected => self.stage = Stage::Starting,
@@ -225,12 +326,25 @@ impl Playback {
                 self.track = None;
                 self.set_status(Status::Idle, cx);
             }
-            PlayerEvent::Track(track) => self.track = track,
+            PlayerEvent::Track(track) => {
+                let changed = track.as_ref().map(|track| &track.uri)
+                    != self.track.as_ref().map(|track| &track.uri);
+                if changed {
+                    // Until it tells us, or we would think this one ends soon.
+                    self.position = Position::now(0, self.position.speed);
+                }
+                let step = track
+                    .as_ref()
+                    .and_then(|playing| self.queue.started(to_track(playing)));
+                self.track = track;
+                self.follow(step, cx);
+            }
             PlayerEvent::Status(status) => self.set_status(status, cx),
             PlayerEvent::Position(position) => self.position = position,
             PlayerEvent::Volume(volume) => self.volume = volume,
             PlayerEvent::Error(message) => self.message = Some(message),
         }
+        self.plan_hand_over(cx);
         cx.notify();
     }
 
@@ -461,6 +575,29 @@ impl Playback {
     }
 }
 
+fn now_playing(track: &Track) -> NowPlaying {
+    NowPlaying {
+        uri: track.uri.clone(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        duration_ms: track.duration_ms.into(),
+    }
+}
+
+/// For tracks we didn't start, so this is all we know.
+fn to_track(playing: &NowPlaying) -> Track {
+    Track {
+        uri: playing.uri.clone(),
+        title: playing.title.clone(),
+        artist: playing.artist.clone(),
+        album: String::new(),
+        duration_ms: playing.duration_ms.try_into().unwrap_or(u32::MAX),
+        cover: None,
+        album_uri: String::new(),
+        artist_uri: String::new(),
+    }
+}
+
 /// Holds the path to Soloist. Written once a key is saved, so if it exists,
 /// setup is done.
 fn saved_binary_file() -> Option<PathBuf> {
@@ -502,13 +639,77 @@ mod tests {
     }
 
     fn song(index: u32) -> NowPlaying {
-        let track = codetta_core::demo::track(index);
-        NowPlaying {
-            uri: track.uri,
-            title: track.title,
-            artist: track.artist,
-            duration_ms: track.duration_ms as u64,
+        now_playing(&codetta_core::demo::track(index))
+    }
+
+    /// Writes down what it is told.
+    struct Recorder(async_channel::Sender<PlayerCommand>, Receiver<PlayerEvent>);
+
+    impl Player for Recorder {
+        fn send(&self, command: PlayerCommand) -> Result<(), NotConnected> {
+            self.0.try_send(command).map_err(|_| NotConnected)
         }
+
+        fn events(&self) -> Receiver<PlayerEvent> {
+            self.1.clone()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn hands_over_the_next_track_in_time(cx: &mut TestAppContext) {
+        let (told, commands) = async_channel::unbounded();
+        let (sender, receiver) = async_channel::unbounded();
+        let playback = cx.new(|cx| {
+            let mut playback = Playback::new(true, cx);
+            playback.connect(Box::new(Recorder(told, receiver)), cx);
+            playback
+        });
+        let tell = |event| sender.try_send(event).unwrap();
+        let next = || loop {
+            match commands.try_recv() {
+                Ok(PlayerCommand::Refresh) => {}
+                command => break command.ok(),
+            }
+        };
+        tell(PlayerEvent::LoggedIn(true));
+        cx.run_until_parked();
+        let tracks: Vec<_> = (0..4).map(codetta_core::demo::track).collect();
+        playback.update(cx, |playback, cx| playback.play(tracks, 0, cx));
+        assert_eq!(next(), Some(PlayerCommand::Play(Some(song(0).uri))));
+
+        let play_until = |left: u64| {
+            tell(PlayerEvent::Track(Some(song(0))));
+            tell(PlayerEvent::Status(Status::Playing));
+            let position = song(0).duration_ms - left;
+            tell(PlayerEvent::Position(Position::now(position, 1.0)));
+        };
+        play_until(50_000);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(25));
+        cx.run_until_parked();
+        assert_eq!(next(), None);
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(next(), Some(PlayerCommand::Enqueue(song(1).uri)));
+
+        // Removed too late: the one after it goes out too, and it gets skipped.
+        play_until(10_000);
+        cx.run_until_parked();
+        playback.update(cx, |playback, cx| {
+            playback.edit_queue(|queue| queue.remove(0), cx);
+        });
+        assert_eq!(next(), Some(PlayerCommand::Enqueue(song(2).uri)));
+        tell(PlayerEvent::Track(Some(song(1))));
+        cx.run_until_parked();
+        assert_eq!(next(), Some(PlayerCommand::Next));
+        tell(PlayerEvent::Track(Some(song(2))));
+        cx.run_until_parked();
+        assert_eq!(next(), None);
+        playback.update(cx, |playback, cx| {
+            assert_eq!(playback.queue().current().unwrap().uri, song(2).uri);
+            assert_eq!(playback.queue().next().count(), 1);
+            playback.set_status(Status::Idle, cx);
+        });
     }
 
     #[gpui_kit::test]
@@ -545,7 +746,7 @@ mod tests {
         cx.run_until_parked();
         playback.update(cx, |playback, cx| {
             assert_eq!(playback.stage, Stage::Ready);
-            playback.play(song(3), cx);
+            playback.play(vec![codetta_core::demo::track(3)], 0, cx);
             playback.toggle(cx);
             playback.seek(5_000, cx);
             playback.change_volume(5, cx);

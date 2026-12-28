@@ -1,6 +1,6 @@
 //! A silent player for demo mode and UI tests.
 
-use std::sync::Mutex;
+use std::{collections::VecDeque, sync::Mutex};
 
 use async_channel::{Receiver, Sender, unbounded};
 use codetta_core::demo;
@@ -21,6 +21,7 @@ struct State {
     status: Status,
     position: Position,
     volume: u8,
+    queue: VecDeque<String>,
 }
 
 impl Default for FakePlayer {
@@ -49,6 +50,13 @@ impl FakePlayer {
 impl Player for FakePlayer {
     fn send(&self, command: PlayerCommand) -> Result<(), NotConnected> {
         let mut state = self.state.lock().unwrap();
+        let command = match command {
+            PlayerCommand::Next => match state.queue.pop_front() {
+                Some(uri) => PlayerCommand::Play(Some(uri)),
+                None => PlayerCommand::Pause,
+            },
+            command => command,
+        };
         match command {
             PlayerCommand::Play(Some(uri)) => match demo::find(&uri) {
                 Some(track) => {
@@ -76,7 +84,8 @@ impl Player for FakePlayer {
             }
             PlayerCommand::Seek(ms) => state.position = Position::now(ms, state.position.speed),
             PlayerCommand::SetVolume(volume) => state.volume = volume,
-            PlayerCommand::Refresh => {}
+            PlayerCommand::Enqueue(uri) => state.queue.push_back(uri),
+            PlayerCommand::Next | PlayerCommand::Refresh => {}
         }
         self.emit(PlayerEvent::Track(state.track.clone()));
         self.emit(PlayerEvent::Status(state.status));

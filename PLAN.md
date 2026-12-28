@@ -178,10 +178,10 @@ Each milestone ends with something that runs. Do not start the next until its "d
 
 ### M2: Login and library
 
-- [ ] librespot login, credentials stored in the system keychain
+- [x] librespot login, credentials stored in the system keychain
 - [x] SQLite schema and migrations
 - [ ] Full sync of Liked Songs, then incremental sync
-- [ ] Real data in the track list; double-click or Enter to play
+- [x] Real data in the track list; double-click or Enter to play
 
 **Done when:** the second launch shows the library from cache within budget, including with the network off.
 
@@ -191,15 +191,14 @@ Each milestone ends with something that runs. Do not start the next until its "d
 - [x] Album and artist pages
 - [x] FTS5 search as you type, with Spotify's results below
 - [x] Like and unlike, add to and remove from playlist
-- [ ] Confirm the changes above with a real account
+- [x] Confirm the changes above with a real account
 
 **Done when:** it covers a normal day of listening without opening the official app.
 
 ### M4: Queue
 
-- [ ] Start with context playback: send the playlist or album URI and let Soloist advance
-- [ ] Then test an app-owned queue: hold the queue in `core` and hand Soloist the next track shortly before the current one ends
-- [ ] Reorder, remove, play next
+- [x] An app-owned queue: hold the queue in `core` and hand Soloist the next track 20 seconds before the current one ends. This replaced context playback, because Soloist can't start a playlist from a given track
+- [x] Reorder, remove, play next
 - [ ] Check gapless playback and late queue changes
 
 **Done when:** editing the queue works and track changes have no audible gap. If gaps can't be avoided, keep context playback as the default.
