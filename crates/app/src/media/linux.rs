@@ -137,7 +137,7 @@ fn metadata(shown: Option<Shown>) -> Metadata {
 #[cfg(test)]
 mod tests {
     use async_channel::unbounded;
-    use mpris_server::zbus::{self, Connection, Proxy};
+    use mpris_server::zbus::{Connection, Proxy};
 
     use super::{MediaKey, Shown, Update, serve};
 
