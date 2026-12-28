@@ -5,11 +5,16 @@ use codetta_player::Status;
 use gpui_kit::{prelude::*, *};
 
 use crate::{
-    library::{ChangeRepeat, Library, Next, Previous, TogglePause, ToggleShuffle, cover_box},
+    library::{
+        ChangeRepeat, Library, NARROW, Next, Previous, TogglePause, ToggleShuffle, cover_box,
+    },
     panels::tip,
-    playback::Stage,
+    playback::{Playback, Stage},
     theme,
 };
+
+/// Below this, shuffle and repeat make way for the title.
+const TINY: Pixels = px(360.0);
 
 // Drawn on a 16 by 16 grid. Only the shape counts: the color comes from us.
 const PREVIOUS: &[u8] = include_bytes!("../icons/previous.svg");
@@ -21,7 +26,7 @@ const REPEAT: &[u8] = include_bytes!("../icons/repeat.svg");
 const REPEAT_ONE: &[u8] = include_bytes!("../icons/repeat-one.svg");
 
 impl Library {
-    pub fn player_bar(&mut self, cx: &mut Context<Self>) -> Div {
+    pub fn player_bar(&mut self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let playback = self.playback.read(cx);
         let (title, artist) = match &playback.track {
             Some(track) => (track.title.clone(), track.artist.clone()),
@@ -46,17 +51,20 @@ impl Library {
             true => (PAUSE, "Pause"),
             false => (PLAY, "Play"),
         };
-        let shuffle = playback.queue().shuffle();
-        let (repeat_icon, repeat_label) = match playback.queue().repeat() {
-            Repeat::Off => (REPEAT, "Repeat is off"),
-            Repeat::All => (REPEAT, "Repeats all"),
-            Repeat::One => (REPEAT_ONE, "Repeats this song"),
+        let shuffle = control(
+            SHUFFLE,
+            shuffle_label(playback),
+            "⇧S",
+            playback.queue().shuffle(),
+            ToggleShuffle,
+        );
+        let repeat = playback.queue().repeat();
+        let icon = match repeat {
+            Repeat::One => REPEAT_ONE,
+            _ => REPEAT,
         };
-        let repeat = playback.queue().repeat() != Repeat::Off;
-        let shuffle_label = match shuffle {
-            true => "Shuffle is on",
-            false => "Shuffle is off",
-        };
+        let on = repeat != Repeat::Off;
+        let repeat = control(icon, repeat_label(playback), "⇧R", on, ChangeRepeat);
         let cover = self.cover_of_playing();
 
         div()
@@ -115,39 +123,66 @@ impl Library {
                         div()
                             .flex_none()
                             .flex()
-                            .child(control(
-                                SHUFFLE,
-                                shuffle_label,
-                                "⇧S",
-                                shuffle,
-                                ToggleShuffle,
-                            ))
+                            .when(width >= TINY, |controls| controls.child(shuffle))
                             .child(control(PREVIOUS, "Previous", "⇧N", true, Previous))
                             .child(control(play_icon, play_label, "Space", true, TogglePause))
                             .child(control(NEXT, "Next", "N", true, Next))
-                            .child(control(
-                                repeat_icon,
-                                repeat_label,
-                                "⇧R",
-                                repeat,
-                                ChangeRepeat,
-                            )),
+                            .when(width >= TINY, |controls| controls.child(repeat)),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_right()
-                            .text_color(rgb(theme::MUTED))
-                            .child(div().child(time))
-                            .child(
-                                div()
-                                    .id("volume")
-                                    .child(volume)
-                                    .tooltip(tip("Volume", "- =")),
-                            ),
-                    ),
+                    // The line above shows how far we are, too.
+                    .when(width >= NARROW, |bar| {
+                        bar.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_right()
+                                .text_color(rgb(theme::MUTED))
+                                .child(div().child(time))
+                                .child(
+                                    div()
+                                        .id("volume")
+                                        .child(volume)
+                                        .tooltip(tip("Volume", "- =")),
+                                ),
+                        )
+                    }),
             )
+    }
+
+    /// Shows a setting that has no room in the player bar.
+    pub fn tell(&mut self, setting: Setting, window: &Window, cx: &mut Context<Self>) {
+        let width = window.viewport_size().width;
+        let playback = self.playback.read(cx);
+        let (hidden_below, notice) = match setting {
+            Setting::Shuffle => (TINY, shuffle_label(playback).into()),
+            Setting::Repeat => (TINY, repeat_label(playback).into()),
+            Setting::Volume => (NARROW, format!("Volume {}", playback.volume)),
+        };
+        if width < hidden_below {
+            self.show_notice(notice, cx);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Setting {
+    Shuffle,
+    Repeat,
+    Volume,
+}
+
+fn shuffle_label(playback: &Playback) -> &'static str {
+    match playback.queue().shuffle() {
+        true => "Shuffle is on",
+        false => "Shuffle is off",
+    }
+}
+
+fn repeat_label(playback: &Playback) -> &'static str {
+    match playback.queue().repeat() {
+        Repeat::Off => "Repeat is off",
+        Repeat::All => "Repeats all",
+        Repeat::One => "Repeats this song",
     }
 }
 

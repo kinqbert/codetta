@@ -27,6 +27,7 @@ use crate::{
     panels::button,
     paths,
     playback::{Playback, Stage, library_file},
+    player_bar::Setting,
     theme,
 };
 
@@ -35,6 +36,8 @@ const ROW: f32 = 44.0;
 const COVER: f32 = 32.0;
 /// Rows above and below the viewport whose covers load early.
 const MARGIN: usize = 12;
+/// Below this, there is only room for what matters most.
+pub const NARROW: Pixels = px(460.0);
 const SEEK_STEP: i64 = 10_000;
 const VOLUME_STEP: i8 = 5;
 
@@ -387,6 +390,20 @@ impl Library {
         })
     }
 
+    /// The same, for what the player bar may have no room to show.
+    fn setting<A: Action>(
+        &self,
+        cx: &mut Context<Self>,
+        setting: Setting,
+        run: impl Fn(&mut Playback, &A, &mut Context<Playback>) + 'static,
+    ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, action: &A, window, cx| {
+            this.playback
+                .update(cx, |playback, cx| run(playback, action, cx));
+            this.tell(setting, window, cx);
+        })
+    }
+
     fn paste_key(&mut self, cx: &mut Context<Self>) {
         // Only when the panel asks for it, so a stray paste can't replace the key.
         let wanted = matches!(
@@ -520,25 +537,26 @@ impl Library {
         }
     }
 
-    /// The same places the keys go to, for the mouse.
-    fn navigation(&self) -> Div {
+    /// The same places the keys go to, for the mouse. Always one row.
+    fn navigation(&self, width: Pixels) -> Div {
+        // The keys go first: `?` lists them too.
+        let key = |key: &'static str| if width < NARROW { "" } else { key };
         div()
             .flex_none()
             .px_3()
             .py_1()
             .flex()
-            .flex_wrap()
-            .gap_2()
+            .gap(px(if width < NARROW { 2.0 } else { 8.0 }))
+            .overflow_hidden()
             .border_b_1()
             .border_color(rgb(theme::LINE))
-            .when(!self.history.is_empty(), |bar| {
-                bar.child(button("back", "Back", "Esc", Back))
-            })
-            .child(button("liked", "Liked", "H", ShowLiked))
-            .child(button("playlists", "Playlists", "P", ShowPlaylists))
-            .child(button("queue", "Queue", "Q", ShowQueue))
-            .child(button("history", "History", "Y", ShowHistory))
-            .child(button("search", "Search", "/", Search))
+            .children([
+                button("liked", "Liked", key("H"), ShowLiked),
+                button("playlists", "Playlists", key("P"), ShowPlaylists),
+                button("queue", "Queue", key("Q"), ShowQueue),
+                button("history", "History", key("Y"), ShowHistory),
+                button("search", "Search", key("/"), Search),
+            ])
     }
 
     fn search_bar(&self) -> Div {
@@ -555,7 +573,7 @@ impl Library {
             .child(div().w_full().child(Input::new(&self.search)))
     }
 
-    fn status(&self, cx: &App) -> Div {
+    fn status(&self, width: Pixels, cx: &App) -> Div {
         let name = match self.playback.read(cx).demo {
             true => "Demo library".into(),
             false => self.page.title(),
@@ -577,24 +595,28 @@ impl Library {
             .px_3()
             .flex()
             .items_center()
-            .justify_between()
             .text_xs()
             .text_color(rgb(theme::MUTED))
             .border_b_1()
             .border_color(rgb(theme::LINE))
             .gap_3()
-            .child(left.min_w_0().truncate())
+            .when(!self.history.is_empty(), |bar| {
+                bar.child(button("back", "Back", "Esc", Back).flex_none())
+            })
+            .child(left.flex_1().min_w_0().truncate())
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(format!(
-                        "app {memory} · {} covers, {:.1} MB",
-                        self.covers.len(),
-                        mb(self.covers.bytes() as u64)
-                    ))
+                    .when(width >= NARROW, |right| {
+                        right.child(format!(
+                            "app {memory} · {} covers, {:.1} MB",
+                            self.covers.len(),
+                            mb(self.covers.bytes() as u64)
+                        ))
+                    })
                     .child(button("keys", "Keys", "?", ToggleKeys)),
             )
     }
@@ -641,7 +663,8 @@ pub fn cover_box(image: Option<Arc<RenderImage>>) -> Div {
 }
 
 impl Render for Library {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = window.viewport_size().width;
         div()
             .size_full()
             .flex()
@@ -673,12 +696,16 @@ impl Render for Library {
             .on_action(self.control(cx, |playback, _: &SeekForward, cx| {
                 playback.seek_by(SEEK_STEP, cx);
             }))
-            .on_action(self.control(cx, |playback, _: &VolumeDown, cx| {
-                playback.change_volume(-VOLUME_STEP, cx);
-            }))
-            .on_action(self.control(cx, |playback, _: &VolumeUp, cx| {
-                playback.change_volume(VOLUME_STEP, cx);
-            }))
+            .on_action(
+                self.setting(cx, Setting::Volume, |playback, _: &VolumeDown, cx| {
+                    playback.change_volume(-VOLUME_STEP, cx);
+                }),
+            )
+            .on_action(
+                self.setting(cx, Setting::Volume, |playback, _: &VolumeUp, cx| {
+                    playback.change_volume(VOLUME_STEP, cx);
+                }),
+            )
             .on_action(self.control(cx, |playback, _: &Retry, cx| {
                 if matches!(playback.stage, Stage::Failed(_)) {
                     playback.start(cx);
@@ -729,12 +756,16 @@ impl Render for Library {
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
             .on_action(self.control(cx, |playback, _: &Next, cx| playback.next(cx)))
             .on_action(self.control(cx, |playback, _: &Previous, cx| playback.previous(cx)))
-            .on_action(self.control(cx, |playback, _: &ToggleShuffle, cx| {
-                playback.toggle_shuffle(cx);
-            }))
-            .on_action(self.control(cx, |playback, _: &ChangeRepeat, cx| {
-                playback.change_repeat(cx);
-            }))
+            .on_action(
+                self.setting(cx, Setting::Shuffle, |playback, _: &ToggleShuffle, cx| {
+                    playback.toggle_shuffle(cx);
+                }),
+            )
+            .on_action(
+                self.setting(cx, Setting::Repeat, |playback, _: &ChangeRepeat, cx| {
+                    playback.change_repeat(cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
                 window.focus(&this.focus, cx);
                 this.open_page(Page::History, cx);
@@ -747,9 +778,9 @@ impl Render for Library {
             .on_action(cx.listener(|this, _: &PlayNext, _, cx| this.enqueue(true, cx)))
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_in_queue(true, cx)))
             .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_in_queue(false, cx)))
-            .child(self.status(cx))
+            .child(self.status(width, cx))
             .when(self.database.is_some(), |page| {
-                page.child(self.navigation())
+                page.child(self.navigation(width))
             })
             .when(matches!(self.page, Page::Search(_)), |page| {
                 page.child(self.search_bar())
@@ -771,7 +802,7 @@ impl Render for Library {
                     }),
             )
             .children(self.panel(cx))
-            .child(self.player_bar(cx))
+            .child(self.player_bar(width, cx))
     }
 }
 

@@ -134,6 +134,7 @@ fn key_field() -> Stateful<Div> {
         .bg(rgb(theme::BACKGROUND))
 }
 
+/// Tighter without a key.
 pub fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> Stateful<Div> {
     let key = keys::name(key);
     div()
@@ -141,7 +142,7 @@ pub fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> 
         .role(Role::Button)
         .aria_label(label.to_owned())
         .aria_keyshortcuts(key.clone())
-        .px_2()
+        .px(px(if key.is_empty() { 4.0 } else { 8.0 }))
         .py_1()
         .flex()
         .gap_2()
@@ -152,7 +153,9 @@ pub fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> 
         .hover(|button| button.bg(rgb(theme::HOVER)))
         .text_color(rgb(theme::TEXT))
         .child(label.to_owned())
-        .child(div().text_color(rgb(theme::MUTED)).child(key))
+        .when(!key.is_empty(), |button| {
+            button.child(div().text_color(rgb(theme::MUTED)).child(key))
+        })
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
 
