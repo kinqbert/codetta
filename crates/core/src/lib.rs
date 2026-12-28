@@ -20,6 +20,69 @@ pub struct Track {
     pub album: String,
     pub duration_ms: u32,
     pub cover: Option<CoverId>,
+    /// Empty when unknown, like the next one.
+    pub album_uri: String,
+    /// The first artist, if there are several.
+    pub artist_uri: String,
+}
+
+/// A playlist, or a folder of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Playlist {
+    pub uri: String,
+    pub name: String,
+    pub folder: bool,
+    /// How many folders it is in.
+    pub depth: u8,
+    /// Whether we may add and remove tracks.
+    pub editable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Album {
+    pub uri: String,
+    pub title: String,
+    /// The year, or whatever else tells it apart.
+    pub detail: String,
+    pub cover: Option<CoverId>,
+}
+
+/// One line in a list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Row {
+    Track(Track),
+    Playlist(Playlist),
+    Album(Album),
+    Heading(String),
+}
+
+impl Row {
+    /// Empty for headings.
+    pub fn uri(&self) -> &str {
+        match self {
+            Row::Track(track) => &track.uri,
+            Row::Playlist(playlist) => &playlist.uri,
+            Row::Album(album) => &album.uri,
+            Row::Heading(_) => "",
+        }
+    }
+
+    pub fn cover(&self) -> Option<CoverId> {
+        match self {
+            Row::Track(track) => track.cover,
+            Row::Album(album) => album.cover,
+            Row::Playlist(_) | Row::Heading(_) => None,
+        }
+    }
+
+    /// Headings and folders are only there to be read.
+    pub fn selectable(&self) -> bool {
+        match self {
+            Row::Playlist(playlist) => !playlist.folder,
+            Row::Heading(_) => false,
+            Row::Track(_) | Row::Album(_) => true,
+        }
+    }
 }
 
 impl Track {

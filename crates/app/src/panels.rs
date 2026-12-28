@@ -46,7 +46,7 @@ impl Library {
                     ],
                 ));
             }
-            LibraryEvent::Syncing | LibraryEvent::Changed | LibraryEvent::UpToDate => return None,
+            _ => return None,
         };
         let buttons = vec![button("log-in", label, "L", LogIn)];
         Some(panel(title, text.into(), buttons))
@@ -81,7 +81,7 @@ impl Library {
                 "Create a key on Spotify's site and copy it, then paste it here. \
                  It goes straight to Soloist."
                     .into(),
-                vec![button("get-key", "Get a key", "A", GetKey), key_field()],
+                vec![button("get-key", "Get a key", "W", GetKey), key_field()],
             ),
             Stage::NeedsPairing => (
                 "3 of 3 · Pair with your account",
@@ -144,7 +144,7 @@ fn key_field() -> Stateful<Div> {
         .bg(rgb(theme::BACKGROUND))
 }
 
-fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> Stateful<Div> {
+pub fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> Stateful<Div> {
     div()
         .id(id)
         .px_2()

@@ -1,16 +1,21 @@
 //! The local library, in SQLite.
 
 use std::{
+    collections::HashSet,
     path::Path,
     thread,
     time::{Duration, Instant},
 };
 
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension, Result, Row, Transaction, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Result, Row, Transaction,
+    TransactionBehavior, params,
 };
 
-use crate::{CoverId, Track, sync::LikedItem};
+use crate::{
+    CoverId, Playlist, Track,
+    sync::{LikedItem, ListedPlaylist},
+};
 
 /// Each entry upgrades the schema by one version. Only ever add to the end.
 const MIGRATIONS: &[&str] = &["
@@ -28,9 +33,67 @@ const MIGRATIONS: &[&str] = &["
     ) WITHOUT ROWID;
     CREATE INDEX liked_by_date ON liked (added_at DESC, uri);
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+", "
+    ALTER TABLE track RENAME TO old_track;
+    CREATE TABLE track (
+        id INTEGER PRIMARY KEY,
+        uri TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        artist TEXT NOT NULL,
+        album TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        cover BLOB,
+        album_uri TEXT NOT NULL,
+        artist_uri TEXT NOT NULL,
+        -- 0 means it was saved before we kept everything above.
+        complete INTEGER NOT NULL
+    );
+    INSERT INTO track (uri, title, artist, album, duration_ms, cover, album_uri, artist_uri, complete)
+        SELECT uri, title, artist, album, duration_ms, cover, '', '', 0 FROM old_track;
+    DROP TABLE old_track;
+
+    CREATE VIRTUAL TABLE track_search USING fts5(
+        title, artist, album,
+        content = 'track', content_rowid = 'id',
+        tokenize = 'unicode61 remove_diacritics 2', prefix = '1 2 3'
+    );
+    INSERT INTO track_search (track_search) VALUES ('rebuild');
+    CREATE TRIGGER track_added AFTER INSERT ON track BEGIN
+        INSERT INTO track_search (rowid, title, artist, album)
+            VALUES (new.id, new.title, new.artist, new.album);
+    END;
+    CREATE TRIGGER track_changed AFTER UPDATE ON track BEGIN
+        INSERT INTO track_search (track_search, rowid, title, artist, album)
+            VALUES ('delete', old.id, old.title, old.artist, old.album);
+        INSERT INTO track_search (rowid, title, artist, album)
+            VALUES (new.id, new.title, new.artist, new.album);
+    END;
+
+    CREATE TABLE playlist (
+        position INTEGER PRIMARY KEY,
+        uri TEXT NOT NULL,
+        name TEXT NOT NULL,
+        folder INTEGER NOT NULL,
+        depth INTEGER NOT NULL,
+        editable INTEGER NOT NULL,
+        revision BLOB NOT NULL
+    );
+    CREATE TABLE playlist_track (
+        playlist TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        uri TEXT NOT NULL,
+        PRIMARY KEY (playlist, position)
+    ) WITHOUT ROWID;
+    CREATE INDEX playlist_track_by_uri ON playlist_track (uri);
+    -- Which revision of a playlist its tracks above are from.
+    CREATE TABLE playlist_synced (uri TEXT PRIMARY KEY, revision BLOB NOT NULL) WITHOUT ROWID;
 "];
 
 const LIKED_TOKEN: &str = "liked_sync_token";
+/// Enough to scroll through, few enough to be instant.
+const SEARCH_LIMIT: usize = 200;
+const TRACK: &str = "track.uri, track.title, track.artist, track.album, track.duration_ms,
+    track.cover, track.album_uri, track.artist_uri";
 const ACCOUNT: &str = "account";
 /// How long to wait for another connection to finish.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -62,7 +125,7 @@ impl Store {
         use_wal(&db)?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         // Takes the write lock first, so two connections can't both migrate.
-        let change = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = change.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         for migration in MIGRATIONS.iter().skip(version as usize) {
             change.execute_batch(migration)?;
@@ -76,48 +139,192 @@ impl Store {
 
     /// Liked Songs, newest first. Leaves out tracks we have no details for yet.
     pub fn liked_tracks(&self) -> Result<Vec<Track>> {
+        self.tracks(
+            "FROM liked JOIN track USING (uri) ORDER BY added_at DESC, liked.uri",
+            [],
+        )
+    }
+
+    pub fn liked_uris(&self) -> Result<HashSet<String>> {
         self.db
-            .prepare(
-                "SELECT uri, title, artist, album, duration_ms, cover
-                 FROM liked JOIN track USING (uri) ORDER BY added_at DESC, uri",
-            )?
-            .query_map([], read_track)?
+            .prepare("SELECT uri FROM liked")?
+            .query_map([], |row| row.get(0))?
             .collect()
     }
 
-    /// Liked Songs whose details are still missing, newest first.
-    pub fn liked_without_details(&self) -> Result<Vec<String>> {
+    pub fn playlists(&self) -> Result<Vec<Playlist>> {
+        self.db
+            .prepare("SELECT uri, name, folder, depth, editable FROM playlist ORDER BY position")?
+            .query_map([], |row| {
+                Ok(Playlist {
+                    uri: row.get(0)?,
+                    name: row.get(1)?,
+                    folder: row.get(2)?,
+                    depth: row.get(3)?,
+                    editable: row.get(4)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn playlist_tracks(&self, playlist: &str) -> Result<Vec<Track>> {
+        self.tracks(
+            "FROM playlist_track JOIN track USING (uri) WHERE playlist = ?1 ORDER BY position",
+            [playlist],
+        )
+    }
+
+    /// Finds tracks in the library: every word must start a word in the title,
+    /// artist or album.
+    pub fn search(&self, query: &str) -> Result<Vec<Track>> {
+        // Quoted, so nothing the user types is taken for search syntax.
+        let words: Vec<_> = query
+            .split(|letter: char| !letter.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(|word| format!("\"{word}\"*"))
+            .collect();
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.tracks(
+            &format!(
+                "FROM track_search JOIN track ON track.id = track_search.rowid
+                 WHERE track_search MATCH ?1
+                   AND (EXISTS (SELECT 1 FROM liked WHERE liked.uri = track.uri)
+                     OR EXISTS (SELECT 1 FROM playlist_track WHERE playlist_track.uri = track.uri))
+                 ORDER BY bm25(track_search, 3, 2, 1) LIMIT {SEARCH_LIMIT}"
+            ),
+            [words.join(" ")],
+        )
+    }
+
+    fn tracks(&self, rest: &str, params: impl rusqlite::Params) -> Result<Vec<Track>> {
+        self.db
+            .prepare(&format!("SELECT {TRACK} {rest}"))?
+            .query_map(params, read_track)?
+            .collect()
+    }
+
+    /// Library tracks whose details are missing or incomplete.
+    pub fn without_details(&self) -> Result<Vec<String>> {
         self.db
             .prepare(
-                "SELECT uri FROM liked WHERE uri NOT IN (SELECT uri FROM track)
-                 ORDER BY added_at DESC, uri",
+                "SELECT uri FROM (
+                     SELECT uri, added_at FROM liked UNION ALL SELECT uri, 0 FROM playlist_track
+                 )
+                 WHERE uri NOT IN (SELECT uri FROM track WHERE complete)
+                 GROUP BY uri ORDER BY max(added_at) DESC, uri",
             )?
             .query_map([], |row| row.get(0))?
             .collect()
     }
 
     pub fn save_tracks(&mut self, tracks: &[Track]) -> Result<()> {
-        let change = self.db.transaction()?;
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_tracks(&change, tracks)?;
+        change.commit()
+    }
+
+    /// Stands in for tracks Spotify no longer has, so we don't ask again.
+    pub fn save_unavailable(&mut self, uris: &[String]) -> Result<()> {
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for uri in uris {
+            change.execute(
+                "INSERT INTO track (uri, title, artist, album, duration_ms, album_uri, artist_uri, complete)
+                 VALUES (?1, 'Unavailable track', '', '', 0, '', '', 1)
+                 ON CONFLICT (uri) DO UPDATE SET complete = 1",
+                [uri],
+            )?;
+        }
+        change.commit()
+    }
+
+    /// `added_at` is `None` to unlike. The next sync brings the same change
+    /// again, which does no harm.
+    pub fn set_liked(&mut self, track: &Track, added_at: Option<i64>) -> Result<()> {
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(added_at) = added_at {
+            write_tracks(&change, std::slice::from_ref(track))?;
+            change.execute(
+                "INSERT OR REPLACE INTO liked (uri, added_at) VALUES (?1, ?2)",
+                params![track.uri, added_at],
+            )?;
+        } else {
+            change.execute("DELETE FROM liked WHERE uri = ?1", [&track.uri])?;
+        }
+        change.commit()
+    }
+
+    /// Saves the list of playlists. Their tracks stay until synced again.
+    pub fn replace_playlists(&mut self, playlists: &[ListedPlaylist]) -> Result<()> {
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        change.execute("DELETE FROM playlist", [])?;
         {
             let mut insert = change.prepare(
-                "INSERT OR REPLACE INTO track (uri, title, artist, album, duration_ms, cover)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO playlist (position, uri, name, folder, depth, editable, revision)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
-            for track in tracks {
-                let cover = match &track.cover {
-                    Some(CoverId::Spotify(id)) => Some(&id[..]),
-                    _ => None,
-                };
+            for (position, listed) in playlists.iter().enumerate() {
+                let playlist = &listed.playlist;
                 insert.execute(params![
-                    track.uri,
-                    track.title,
-                    track.artist,
-                    track.album,
-                    track.duration_ms,
-                    cover
+                    position as i64,
+                    playlist.uri,
+                    playlist.name,
+                    playlist.folder,
+                    playlist.depth,
+                    playlist.editable,
+                    listed.revision
                 ])?;
             }
         }
+        change.execute_batch(
+            "DELETE FROM playlist_track WHERE playlist NOT IN (SELECT uri FROM playlist);
+             DELETE FROM playlist_synced WHERE uri NOT IN (SELECT uri FROM playlist);",
+        )?;
+        change.commit()
+    }
+
+    /// Playlists that changed since their tracks were saved, in list order.
+    pub fn outdated_playlists(&self) -> Result<Vec<String>> {
+        self.db
+            .prepare(
+                "SELECT uri FROM playlist WHERE NOT folder AND NOT EXISTS (
+                     SELECT 1 FROM playlist_synced AS synced
+                     WHERE synced.uri = playlist.uri AND synced.revision = playlist.revision
+                 ) GROUP BY uri ORDER BY min(position)",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    }
+
+    pub fn replace_playlist_tracks(&mut self, playlist: &str, uris: &[String]) -> Result<()> {
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        change.execute("DELETE FROM playlist_track WHERE playlist = ?1", [playlist])?;
+        {
+            let mut insert = change.prepare(
+                "INSERT INTO playlist_track (playlist, position, uri) VALUES (?1, ?2, ?3)",
+            )?;
+            for (position, uri) in uris.iter().enumerate() {
+                insert.execute(params![playlist, position as i64, uri])?;
+            }
+        }
+        // The revision we knew before asking: if it changed since, the next
+        // sync sees a difference and asks again.
+        change.execute(
+            "INSERT OR REPLACE INTO playlist_synced (uri, revision)
+             SELECT uri, revision FROM playlist WHERE uri = ?1 LIMIT 1",
+            [playlist],
+        )?;
         change.commit()
     }
 
@@ -144,7 +351,10 @@ impl Store {
             return Ok(());
         }
         let change = self.db.transaction()?;
-        change.execute_batch("DELETE FROM liked; DELETE FROM meta;")?;
+        change.execute_batch(
+            "DELETE FROM liked; DELETE FROM meta; DELETE FROM playlist;
+             DELETE FROM playlist_track; DELETE FROM playlist_synced;",
+        )?;
         set_meta(&change, ACCOUNT, account)?;
         change.commit()
     }
@@ -173,6 +383,34 @@ fn use_wal(db: &Connection) -> Result<()> {
             result => return result,
         }
     }
+}
+
+fn write_tracks(change: &Transaction, tracks: &[Track]) -> Result<()> {
+    let mut insert = change.prepare(
+        "INSERT INTO track (uri, title, artist, album, duration_ms, cover, album_uri, artist_uri, complete)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+         ON CONFLICT (uri) DO UPDATE SET
+             title = excluded.title, artist = excluded.artist, album = excluded.album,
+             duration_ms = excluded.duration_ms, cover = excluded.cover,
+             album_uri = excluded.album_uri, artist_uri = excluded.artist_uri, complete = 1",
+    )?;
+    for track in tracks {
+        let cover = match &track.cover {
+            Some(CoverId::Spotify(id)) => Some(&id[..]),
+            _ => None,
+        };
+        insert.execute(params![
+            track.uri,
+            track.title,
+            track.artist,
+            track.album,
+            track.duration_ms,
+            cover,
+            track.album_uri,
+            track.artist_uri
+        ])?;
+    }
+    Ok(())
 }
 
 fn write_liked(change: &Transaction, items: &[LikedItem], token: &str) -> Result<()> {
@@ -207,6 +445,8 @@ fn read_track(row: &Row) -> Result<Track> {
         cover: cover
             .and_then(|id| id.try_into().ok())
             .map(CoverId::Spotify),
+        album_uri: row.get(6)?,
+        artist_uri: row.get(7)?,
     })
 }
 
@@ -240,5 +480,61 @@ mod tests {
         assert_eq!(store.liked_token().unwrap(), None);
         drop(store);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn like(store: &mut Store, title: &str, artist: &str) -> Track {
+        let track = Track {
+            uri: format!("spotify:track:{title}"),
+            title: title.into(),
+            artist: artist.into(),
+            cover: None,
+            ..crate::demo::track(1)
+        };
+        store.set_liked(&track, Some(1)).unwrap();
+        track
+    }
+
+    #[test]
+    fn upgrades_a_version_1_library() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(MIGRATIONS[0]).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 1;
+             INSERT INTO track VALUES ('spotify:track:a', 'Old Song', 'Band', 'Album', 1000, NULL);
+             INSERT INTO liked VALUES ('spotify:track:a', 1);",
+        )
+        .unwrap();
+        db = Store::prepare(db).unwrap().db;
+        let store = Store { db };
+        assert_eq!(store.liked_tracks().unwrap().len(), 1);
+        assert_eq!(store.search("old").unwrap().len(), 1);
+        // Still shown, but fetched again for what version 1 didn't keep.
+        assert_eq!(store.without_details().unwrap(), ["spotify:track:a"]);
+    }
+
+    #[test]
+    fn searches_word_starts_in_any_script() {
+        let mut store = Store::in_memory().unwrap();
+        let cafe = like(&mut store, "Café Müller", "Нічна Хвиля");
+        like(&mut store, "Something Else", "Other Band");
+        let find = |store: &Store, query| store.search(query).unwrap();
+        assert_eq!(find(&store, "cafe mul"), std::slice::from_ref(&cafe));
+        assert_eq!(find(&store, "ХВИ caf"), std::slice::from_ref(&cafe));
+        assert!(find(&store, "ller").is_empty());
+        for odd in ["", "  ", "\"", "* OR", "title:", "NEAR(", "-"] {
+            store.search(odd).unwrap();
+        }
+        store.set_liked(&cafe, None).unwrap();
+        assert!(find(&store, "cafe").is_empty(), "no longer in the library");
+    }
+
+    #[test]
+    fn search_follows_renames() {
+        let mut store = Store::in_memory().unwrap();
+        let mut track = like(&mut store, "Before", "Band");
+        track.title = "After".into();
+        store.save_tracks(&[track]).unwrap();
+        assert!(store.search("before").unwrap().is_empty());
+        assert_eq!(store.search("after").unwrap().len(), 1);
     }
 }

@@ -2,6 +2,7 @@ mod bench;
 mod covers;
 mod library;
 mod memory;
+mod pages;
 mod panels;
 mod paths;
 mod playback;
@@ -94,6 +95,7 @@ fn main() {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
+        base::init(cx);
         library::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| {

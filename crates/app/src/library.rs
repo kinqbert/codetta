@@ -1,6 +1,7 @@
 //! The main view: a status line, a virtualized track list and the player bar.
 
 use std::{
+    collections::HashSet,
     fs,
     ops::Range,
     path::PathBuf,
@@ -8,16 +9,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use codetta_core::{CoverId, Track, store::Store};
+use codetta_core::{CoverId, Row, Track, clock};
 use codetta_player::{NowPlaying, soloist};
-use codetta_spotify::{CoverLoader, LibraryEvent, LibraryService};
-use gpui_kit::{prelude::*, *};
+use codetta_spotify::{CoverLoader, LibraryEvent, LibraryService, Remote};
+use gpui_kit::{
+    base::input::{Input, InputEvent, InputState},
+    prelude::*,
+    *,
+};
 
 use crate::{
     Options,
     bench::{Bench, mb},
     covers::Covers,
-    memory, paths,
+    memory,
+    pages::Page,
+    panels::button,
+    paths,
     playback::{Playback, Stage},
     theme,
 };
@@ -53,7 +61,19 @@ actions!(
         PasteKey,
         Retry,
         LogIn,
-        Sync
+        Sync,
+        PlayAll,
+        Back,
+        Search,
+        LeaveSearch,
+        FocusList,
+        ShowLiked,
+        ShowPlaylists,
+        OpenAlbum,
+        OpenArtist,
+        ToggleLiked,
+        AddTo,
+        Remove
     ]
 );
 
@@ -78,29 +98,63 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("d", Install, context),
         KeyBinding::new("t", Terms, context),
         KeyBinding::new("g", Download, context),
-        KeyBinding::new("a", GetKey, context),
+        KeyBinding::new("w", GetKey, context),
         KeyBinding::new("cmd-v", PasteKey, context),
         KeyBinding::new("ctrl-v", PasteKey, context),
         KeyBinding::new("r", Retry, context),
         KeyBinding::new("l", LogIn, context),
+        KeyBinding::new("shift-enter", PlayAll, context),
+        KeyBinding::new("escape", Back, context),
+        KeyBinding::new("backspace", Back, context),
+        KeyBinding::new("/", Search, context),
+        KeyBinding::new("cmd-f", Search, context),
+        KeyBinding::new("ctrl-f", Search, context),
+        KeyBinding::new("h", ShowLiked, context),
+        KeyBinding::new("p", ShowPlaylists, context),
+        KeyBinding::new("b", OpenAlbum, context),
+        KeyBinding::new("i", OpenArtist, context),
+        KeyBinding::new("f", ToggleLiked, context),
+        KeyBinding::new("a", AddTo, context),
+        KeyBinding::new("x", Remove, context),
+        // From the search field into the results, and out of it.
+        KeyBinding::new("down", FocusList, Some("Search > Input")),
+        KeyBinding::new("escape", LeaveSearch, Some("Search > Input")),
         KeyBinding::new("cmd-r", Sync, context),
         KeyBinding::new("ctrl-r", Sync, context),
     ]);
 }
 
 pub struct Library {
-    tracks: Vec<Track>,
-    selected: usize,
-    scroll: UniformListScrollHandle,
+    pub page: Page,
+    /// Where Back goes, and what was selected there.
+    pub history: Vec<(Page, usize)>,
+    pub rows: Vec<Row>,
+    /// What `rows` is made of: the database's part and Spotify's part.
+    pub local: Vec<Row>,
+    pub remote: Vec<Row>,
+    /// What we are waiting for Spotify to tell us.
+    pub loading: Option<Remote>,
+    pub liked: HashSet<String>,
+    pub selected: usize,
+    pub scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    pub search: Entity<InputState>,
+    pub notice: Option<String>,
+    pub notice_timer: Option<Task<()>>,
+    pub reading: Option<Task<()>>,
+    pub asking: Option<Task<()>>,
+    /// Asked for this playlist's tracks already.
+    pub asked_outdated: bool,
+    /// `None` in demo mode.
+    pub database: Option<PathBuf>,
     pub covers: Covers,
     pub playback: Entity<Playback>,
     /// What plays and its cover, kept so drawing doesn't search for it.
     playing_cover: (Option<String>, Option<CoverId>),
     /// `None` in demo mode, or if it could not start.
-    service: Option<LibraryService>,
+    pub service: Option<LibraryService>,
     pub account: LibraryEvent,
-    timing: Option<Instant>,
+    pub timing: Option<Instant>,
     bench: Option<Bench>,
 }
 
@@ -113,9 +167,22 @@ impl Library {
         }
         let playback = cx.new(|cx| Playback::new(options.demo, cx));
         cx.observe(&playback, |this, _, cx| {
-            this.find_playing_cover(false, cx);
+            this.find_playing_cover(cx);
             cx.notify();
         })
+        .detach();
+
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search your library and Spotify"));
+        cx.subscribe_in(
+            &search,
+            window,
+            |this, search, event, window, cx| match event {
+                InputEvent::Change => this.search_changed(search, cx),
+                InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
+                _ => {}
+            },
+        )
         .detach();
 
         let mut account = LibraryEvent::UpToDate;
@@ -139,11 +206,25 @@ impl Library {
             .detach();
         }
         Self {
-            tracks: if options.demo {
-                codetta_core::demo::library(options.tracks)
+            page: Page::Liked,
+            history: Vec::new(),
+            rows: if options.demo {
+                let tracks = codetta_core::demo::library(options.tracks);
+                tracks.into_iter().map(Row::Track).collect()
             } else {
                 Vec::new()
             },
+            local: Vec::new(),
+            remote: Vec::new(),
+            loading: None,
+            liked: HashSet::new(),
+            search,
+            notice: None,
+            notice_timer: None,
+            reading: None,
+            asking: None,
+            asked_outdated: false,
+            database: database().filter(|_| !options.demo),
             playing_cover: (None, None),
             service,
             account,
@@ -159,7 +240,9 @@ impl Library {
 
     fn receive(&mut self, event: LibraryEvent, cx: &mut Context<Self>) {
         match event {
-            LibraryEvent::Changed => return Self::load(cx),
+            LibraryEvent::Changed => return self.load(cx),
+            LibraryEvent::Opened(remote, rows) => return self.answered(remote, rows, cx),
+            LibraryEvent::Notice(notice) => return self.show_notice(notice, cx),
             // We are online, so covers that failed may work now.
             LibraryEvent::UpToDate => self.covers.retry_failed(),
             _ => {}
@@ -168,47 +251,16 @@ impl Library {
         cx.notify();
     }
 
-    /// Reads the library from disk, off the UI thread.
-    fn load(cx: &mut Context<Self>) {
-        let read = cx.background_executor().spawn(async {
-            let store = Store::open_existing(&database()?).ok()?;
-            store.liked_tracks().ok()
-        });
-        cx.spawn(async move |this, cx| {
-            if let Some(tracks) = read.await {
-                this.update(cx, |this, cx| this.show(tracks, cx)).ok();
-            }
-        })
-        .detach();
-    }
-
-    /// Swaps in a new list and keeps the same track selected.
-    fn show(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
-        // At the top, stay at the top, so new songs come into view.
-        let selected = self.tracks.get(self.selected).filter(|_| self.selected > 0);
-        self.selected = selected
-            .and_then(|old| tracks.iter().position(|track| track.uri == old.uri))
-            .unwrap_or(0);
-        self.tracks = tracks;
-        self.find_playing_cover(true, cx);
-        if !self.tracks.is_empty()
-            && let Some(started) = self.timing.take()
-        {
-            let count = self.tracks.len();
-            println!("{count} tracks after {} ms", started.elapsed().as_millis());
-        }
-        cx.notify();
-    }
-
-    fn find_playing_cover(&mut self, reloaded: bool, cx: &App) {
+    /// Looks for the playing track's cover, unless we have it already.
+    pub fn find_playing_cover(&mut self, cx: &App) {
         let playing = self.playback.read(cx).track.as_ref();
         let uri = playing.map(|track| track.uri.as_str());
-        if reloaded || uri != self.playing_cover.0.as_deref() {
-            let cover = uri
-                .and_then(|uri| self.tracks.iter().find(|track| track.uri == uri))
-                .and_then(|track| track.cover);
-            self.playing_cover = (uri.map(str::to_owned), cover);
+        let same = uri == self.playing_cover.0.as_deref();
+        if same && self.playing_cover.1.is_some() {
+            return;
         }
+        let row = uri.and_then(|uri| self.rows.iter().find(|row| row.uri() == uri));
+        self.playing_cover = (uri.map(str::to_owned), row.and_then(Row::cover));
     }
 
     pub fn cover_of_playing(&mut self) -> Option<Arc<RenderImage>> {
@@ -235,22 +287,33 @@ impl Library {
         }
     }
 
-    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.selected = index.min(self.tracks.len().saturating_sub(1));
+    /// Selects a row, or the nearest one that can be selected.
+    pub fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        let index = index.min(self.rows.len().saturating_sub(1));
+        let after = (index..self.rows.len()).find(|&index| self.rows[index].selectable());
+        let before = (0..index)
+            .rev()
+            .find(|&index| self.rows[index].selectable());
+        // Keep going the same way, so headings don't stop the selection.
+        let found = if index < self.selected {
+            let here = self.rows[index].selectable().then_some(index);
+            here.or(before).or(after)
+        } else {
+            after.or(before)
+        };
+        self.selected = found.unwrap_or(0);
         self.scroll
             .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
-    fn page(&self) -> usize {
+    fn page_rows(&self) -> usize {
         let height = f32::from(self.scroll.0.borrow().base_handle.bounds().size.height);
         ((height / ROW) as usize).saturating_sub(1).max(1)
     }
 
-    fn play(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(track) = self.tracks.get(index) else {
-            return;
-        };
+    pub fn play_track(&mut self, track: &Track, cx: &mut Context<Self>) {
+        self.playing_cover = (Some(track.uri.clone()), track.cover);
         self.playback.update(cx, |playback, cx| {
             let track = NowPlaying {
                 uri: track.uri.clone(),
@@ -259,6 +322,19 @@ impl Library {
                 duration_ms: track.duration_ms as u64,
             };
             playback.play(track, cx);
+        });
+    }
+
+    /// The player tells us which track it starts with.
+    pub fn play_context(&mut self, uri: String, title: String, cx: &mut Context<Self>) {
+        self.playback.update(cx, |playback, cx| {
+            let context = NowPlaying {
+                uri,
+                title,
+                artist: String::new(),
+                duration_ms: 0,
+            };
+            playback.play(context, cx);
         });
     }
 
@@ -296,7 +372,7 @@ impl Library {
     }
 
     fn bench_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.tracks.len();
+        let rows = self.rows.len();
         let Some(bench) = &mut self.bench else { return };
         bench.frame(&self.covers);
 
@@ -332,10 +408,10 @@ impl Library {
     ) -> Vec<Stateful<Div>> {
         let pixels = (COVER * window.scale_factor()).ceil() as u32;
         let near =
-            visible.start.saturating_sub(MARGIN)..(visible.end + MARGIN).min(self.tracks.len());
-        let wanted: Vec<_> = self.tracks[near]
+            visible.start.saturating_sub(MARGIN)..(visible.end + MARGIN).min(self.rows.len());
+        let wanted: Vec<_> = self.rows[near]
             .iter()
-            .filter_map(|track| track.cover)
+            .filter_map(Row::cover)
             .chain(self.playing_cover.1)
             .collect();
         self.covers.want(&wanted, pixels, window, cx);
@@ -343,66 +419,116 @@ impl Library {
     }
 
     fn row(&mut self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let cover = self.tracks[index].cover.and_then(|id| self.covers.get(id));
-        let track = &self.tracks[index];
-        let playing = self
-            .playback
-            .read(cx)
-            .track
-            .as_ref()
-            .is_some_and(|playing| playing.uri == track.uri);
-
-        div()
+        let row = &self.rows[index];
+        let cover = row.cover().and_then(|id| self.covers.get(id));
+        let line = div()
             .id(index)
             .h(px(ROW))
             .w_full()
             .px_3()
             .flex()
             .items_center()
-            .gap_3()
-            .hover(|row| row.bg(rgb(theme::HOVER)))
-            .when(self.selected == index, |row| row.bg(rgb(theme::SELECTED)))
-            .on_click(cx.listener(move |library, event: &ClickEvent, _, cx| {
+            .gap_3();
+        if !row.selectable() {
+            let (name, depth) = match row {
+                Row::Heading(name) => (name, 0),
+                Row::Playlist(folder) => (&folder.name, folder.depth),
+                _ => return line,
+            };
+            return line
+                .pl(indent(depth))
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .child(name.clone());
+        }
+
+        let playing = self.playback.read(cx).track.as_ref();
+        let playing = playing.is_some_and(|playing| playing.uri == row.uri());
+        let line = line
+            .hover(|line| line.bg(rgb(theme::HOVER)))
+            .when(self.selected == index, |line| line.bg(rgb(theme::SELECTED)))
+            .on_click(cx.listener(move |library, event: &ClickEvent, window, cx| {
+                window.focus(&library.focus, cx);
                 library.select(index, cx);
                 if event.click_count() == 2 {
-                    library.play(index, cx);
+                    library.activate(window, cx);
                 }
-            }))
-            .child(cover_box(cover))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .when(playing, |title| title.text_color(rgb(theme::ACCENT)))
-                            .child(track.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED))
-                            .child(format!("{} · {}", track.artist, track.album)),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(theme::MUTED))
-                    .child(track.length()),
-            )
+            }));
+        match row {
+            Row::Track(track) => line
+                .child(cover_box(cover))
+                .child(two_lines(
+                    track.title.clone(),
+                    format!("{} · {}", track.artist, track.album),
+                    playing,
+                ))
+                .when(self.liked.contains(&track.uri), |line| {
+                    line.child(div().text_xs().text_color(rgb(theme::ACCENT)).child("♥"))
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(clock(track.duration_ms.into())),
+                ),
+            Row::Album(album) => line.child(cover_box(cover)).child(two_lines(
+                album.title.clone(),
+                album.detail.clone(),
+                false,
+            )),
+            Row::Playlist(playlist) => line
+                .pl(indent(playlist.depth))
+                .child(div().truncate().child(playlist.name.clone())),
+            Row::Heading(_) => line,
+        }
+    }
+
+    /// The same places the keys go to, for the mouse.
+    fn navigation(&self) -> Div {
+        div()
+            .flex_none()
+            .px_3()
+            .py_1()
+            .flex()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgb(theme::LINE))
+            .when(!self.history.is_empty(), |bar| {
+                bar.child(button("back", "Back", "Esc", Back))
+            })
+            .child(button("liked", "Liked", "H", ShowLiked))
+            .child(button("playlists", "Playlists", "P", ShowPlaylists))
+            .child(button("search", "Search", "/", Search))
+    }
+
+    fn search_bar(&self) -> Div {
+        div()
+            .key_context("Search")
+            .flex_none()
+            .h(px(36.0))
+            .px_3()
+            .flex()
+            .items_center()
+            .bg(rgb(theme::RAISED))
+            .border_b_1()
+            .border_color(rgb(theme::LINE))
+            .child(div().w_full().child(Input::new(&self.search)))
     }
 
     fn status(&self, cx: &App) -> Div {
         let name = match self.playback.read(cx).demo {
-            true => "Demo library",
-            false => "Liked Songs",
+            true => "Demo library".into(),
+            false => self.page.title(),
         };
-        let state = match self.account {
-            LibraryEvent::Syncing => " · syncing",
+        let count = self.rows.iter().filter(|row| row.selectable()).count();
+        let state = match (&self.loading, &self.account) {
+            (Some(_), _) => " · loading",
+            (None, LibraryEvent::Syncing) => " · syncing",
             _ => "",
+        };
+        let left = match &self.notice {
+            Some(notice) => div().text_color(rgb(theme::ACCENT)).child(notice.clone()),
+            None => div().child(format!("{name} · {count}{state}")),
         };
         let memory = memory::used().map_or("n/a".into(), |m| format!("{:.0} MB", mb(m)));
         div()
@@ -416,12 +542,13 @@ impl Library {
             .text_color(rgb(theme::MUTED))
             .border_b_1()
             .border_color(rgb(theme::LINE))
-            .child(format!("{name} · {} tracks{state}", self.tracks.len()))
-            .child(format!(
+            .gap_3()
+            .child(left.min_w_0().truncate())
+            .child(div().flex_none().child(format!(
                 "app {memory} · {} covers, {:.1} MB",
                 self.covers.len(),
                 mb(self.covers.bytes() as u64)
-            ))
+            )))
     }
 }
 
@@ -437,6 +564,30 @@ fn start_service() -> Result<LibraryService, String> {
     LibraryService::start(database).map_err(|error| error.to_string())
 }
 
+/// Room for the folders a playlist is in.
+fn indent(depth: u8) -> Pixels {
+    px(12.0 + 16.0 * depth as f32)
+}
+
+fn two_lines(title: String, detail: String, accent: bool) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(
+            div()
+                .truncate()
+                .when(accent, |title| title.text_color(rgb(theme::ACCENT)))
+                .child(title),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .child(detail),
+        )
+}
+
 pub fn cover_box(image: Option<Arc<RenderImage>>) -> Div {
     div()
         .flex_none()
@@ -448,8 +599,6 @@ pub fn cover_box(image: Option<Arc<RenderImage>>) -> Div {
 impl Render for Library {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .key_context("Library")
-            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
@@ -463,16 +612,16 @@ impl Render for Library {
                 this.select(this.selected + 1, cx);
             }))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                this.select(this.selected.saturating_sub(this.page()), cx);
+                this.select(this.selected.saturating_sub(this.page_rows()), cx);
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                this.select(this.selected + this.page(), cx);
+                this.select(this.selected + this.page_rows(), cx);
             }))
             .on_action(cx.listener(|this, _: &Top, _, cx| this.select(0, cx)))
             .on_action(cx.listener(|this, _: &Bottom, _, cx| {
-                this.select(this.tracks.len(), cx);
+                this.select(this.rows.len(), cx);
             }))
-            .on_action(cx.listener(|this, _: &Play, _, cx| this.play(this.selected, cx)))
+            .on_action(cx.listener(|this, _: &Play, window, cx| this.activate(window, cx)))
             .on_action(self.control(cx, |playback, _: &TogglePause, cx| playback.toggle(cx)))
             .on_action(self.control(cx, |playback, _: &SeekBack, cx| {
                 playback.seek_by(-SEEK_STEP, cx);
@@ -515,12 +664,46 @@ impl Render for Library {
             }))
             .on_action(cx.listener(|this, _: &LogIn, _, _| this.log_in()))
             .on_action(cx.listener(|this, _: &Sync, _, _| this.sync()))
+            .on_action(cx.listener(|this, _: &PlayAll, _, cx| this.play_all(cx)))
+            .on_action(cx.listener(|this, _: &Back, window, cx| {
+                this.go_back(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Search, window, cx| this.show_search(window, cx)))
+            .on_action(cx.listener(|this, _: &LeaveSearch, window, cx| {
+                window.focus(&this.focus, cx);
+                this.go_back(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusList, window, cx| {
+                window.focus(&this.focus, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowLiked, _, cx| this.open_page(Page::Liked, cx)))
+            .on_action(cx.listener(|this, _: &ShowPlaylists, _, cx| {
+                this.open_page(Page::Playlists, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenAlbum, _, cx| this.open_album(cx)))
+            .on_action(cx.listener(|this, _: &OpenArtist, _, cx| this.open_artist(cx)))
+            .on_action(cx.listener(|this, _: &ToggleLiked, _, cx| this.toggle_liked(cx)))
+            .on_action(cx.listener(|this, _: &AddTo, _, cx| this.add_to(cx)))
+            .on_action(cx.listener(|this, _: &Remove, _, cx| this.remove_from_playlist(cx)))
             .child(self.status(cx))
+            .when(self.database.is_some(), |page| {
+                page.child(self.navigation())
+            })
+            .when(matches!(self.page, Page::Search(_)), |page| {
+                page.child(self.search_bar())
+            })
             .child(
-                uniform_list("tracks", self.tracks.len(), cx.processor(Self::rows))
-                    .track_scroll(&self.scroll)
+                // Only here, so its single-letter keys don't reach the search field.
+                div()
+                    .key_context("Library")
+                    .track_focus(&self.focus)
                     .flex_1()
-                    .min_h_0(),
+                    .min_h_0()
+                    .child(
+                        uniform_list("rows", self.rows.len(), cx.processor(Self::rows))
+                            .track_scroll(&self.scroll)
+                            .size_full(),
+                    ),
             )
             .children(self.panel(cx))
             .child(self.player_bar(cx))
@@ -537,7 +720,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn keys_reach_the_player(cx: &mut TestAppContext) {
-        cx.update(bind_keys);
+        cx.update(|cx| {
+            gpui_kit::base::init(cx);
+            bind_keys(cx);
+        });
         let options = Options {
             demo: true,
             tracks: 100,
@@ -552,7 +738,7 @@ mod tests {
         library.read_with(cx, |library, cx| {
             let playback = library.playback.read(cx);
             let track = playback.track.as_ref().unwrap();
-            assert_eq!(track.uri, library.tracks[2].uri);
+            assert_eq!(track.uri, library.rows[2].uri());
             assert_eq!(playback.status, Status::Paused);
             assert!(playback.position() >= SEEK_STEP as u64);
             assert_eq!(playback.volume, 50);

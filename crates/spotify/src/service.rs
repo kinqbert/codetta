@@ -1,24 +1,33 @@
-//! Logs in and syncs on its own thread. Results go into the database; the app
-//! only hears that something changed.
+//! Logs in, syncs and makes changes, all on one thread. The library goes into
+//! the database, and the app only hears that something changed.
 
 use std::{
+    collections::VecDeque,
     io::Write,
     net::TcpStream,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::mpsc::{self, RecvTimeoutError, TryRecvError},
     thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_channel::{Receiver, Sender, unbounded};
 use codetta_core::{
+    Row, Track,
     store::Store,
-    sync::{SyncError, sync_liked},
+    sync::{SyncError, sync_liked, sync_playlist, sync_playlists},
 };
 
 use crate::{
-    Error, keychain,
+    Error,
+    keychain::{self, Login},
     private::{self, LOGIN_PORT, Private},
 };
+
+/// Close the connection after this long without a request.
+const KEEP_OPEN: Duration = Duration::from_secs(5 * 60);
+/// Playlists in a row that may fail before we call it a network problem.
+const MAX_FAILURES: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryEvent {
@@ -32,11 +41,42 @@ pub enum LibraryEvent {
     UpToDate,
     /// The last login or sync failed. The database is still good.
     Failed(String),
+    /// The answer to [`LibraryService::open`].
+    Opened(Remote, Result<Vec<Row>, String>),
+    /// What came of a change the user made.
+    Notice(String),
+}
+
+/// Something only Spotify can show us.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Remote {
+    Album(String),
+    Artist(String),
+    Search(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Change {
+    Like(Track),
+    Unlike(Track),
+    Add {
+        playlist: String,
+        track: String,
+    },
+    Remove {
+        playlist: String,
+        track: String,
+        /// Counting tracks only, from 0.
+        position: usize,
+    },
 }
 
 enum Request {
     LogIn,
     Sync,
+    Open(Remote),
+    SyncPlaylist(String),
+    Change(Change),
 }
 
 pub struct LibraryService {
@@ -51,7 +91,7 @@ impl LibraryService {
         let (sender, events) = unbounded();
         thread::Builder::new()
             .name("library".into())
-            .spawn(move || run(&database, &queue, &sender))?;
+            .spawn(move || run(&database, &queue, sender))?;
         Ok(Self { requests, events })
     }
 
@@ -67,86 +107,277 @@ impl LibraryService {
                 .write_all(b"GET /login?error=cancelled HTTP/1.1\r\n\r\n")
                 .ok();
         }
-        self.requests.send(Request::LogIn).ok();
+        self.send(Request::LogIn);
     }
 
     pub fn sync(&self) {
-        self.requests.send(Request::Sync).ok();
+        self.send(Request::Sync);
+    }
+
+    pub fn open(&self, remote: Remote) {
+        self.send(Request::Open(remote));
+    }
+
+    /// Gets one playlist now, ahead of the others.
+    pub fn sync_playlist(&self, uri: String) {
+        self.send(Request::SyncPlaylist(uri));
+    }
+
+    pub fn change(&self, change: Change) {
+        self.send(Request::Change(change));
+    }
+
+    fn send(&self, request: Request) {
+        self.requests.send(request).ok();
     }
 }
 
-fn run(database: &Path, requests: &mpsc::Receiver<Request>, events: &Sender<LibraryEvent>) {
-    let emit = |event| {
-        events.try_send(event).ok();
-    };
-    let mut store = None;
+fn run(database: &Path, requests: &mpsc::Receiver<Request>, events: Sender<LibraryEvent>) {
     let mut request = Request::Sync;
-    loop {
-        if store.is_none() {
-            match Store::open(database) {
-                Ok(opened) => {
-                    store = Some(opened);
-                    // The app waits for this before it reads the library.
-                    emit(LibraryEvent::Changed);
-                }
-                Err(error) => emit(LibraryEvent::Failed(database_error(&error))),
+    let store = loop {
+        match Store::open(database) {
+            Ok(store) => break store,
+            Err(error) => {
+                events
+                    .try_send(LibraryEvent::Failed(database_error(&error)))
+                    .ok();
             }
         }
-        let Some(store) = &mut store else {
-            // Trying again starts here.
-            match requests.recv() {
-                Ok(next) => request = next,
-                Err(_) => return,
-            }
-            continue;
-        };
-        let connection = match request {
-            Request::LogIn => {
-                emit(LibraryEvent::LoggingIn);
-                log_in()
-            }
-            Request::Sync => match keychain::load() {
-                Ok(Some(login)) => {
-                    emit(LibraryEvent::Syncing);
-                    Private::connect(&login)
-                }
-                Ok(None) => Err(Error::LoggedOut),
-                Err(reason) => Err(Error::Other(reason)),
-            },
-        };
-        let result = connection.and_then(|private| {
-            emit(LibraryEvent::Syncing);
-            sync(store, private, || emit(LibraryEvent::Changed))
-        });
-        emit(match result {
-            Ok(()) => LibraryEvent::UpToDate,
-            Err(Error::LoggedOut) => LibraryEvent::LoggedOut,
-            Err(Error::Other(reason)) => LibraryEvent::Failed(reason),
-        });
-        request = match requests.recv() {
-            Ok(request) => request,
+        // Trying again starts here.
+        match requests.recv() {
+            Ok(next) => request = next,
             Err(_) => return,
+        }
+    };
+    let mut worker = Worker {
+        store,
+        events,
+        login: None,
+        connection: None,
+        outdated: VecDeque::new(),
+        failures: 0,
+    };
+    // The app waits for this before it reads the library.
+    worker.emit(LibraryEvent::Changed);
+    loop {
+        worker.handle(request);
+        // Playlists load one by one, so anything the user does comes first.
+        request = loop {
+            if worker.outdated.is_empty() {
+                match requests.recv_timeout(KEEP_OPEN) {
+                    Ok(request) => break request,
+                    Err(RecvTimeoutError::Timeout) => worker.connection = None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                // Closed now, so there is nothing left to wake up for.
+                match requests.recv() {
+                    Ok(request) => break request,
+                    Err(_) => return,
+                }
+            }
+            match requests.try_recv() {
+                Ok(request) => break request,
+                Err(TryRecvError::Empty) => worker.next_playlist(),
+                Err(TryRecvError::Disconnected) => return,
+            }
         };
+    }
+}
+
+struct Worker {
+    store: Store,
+    events: Sender<LibraryEvent>,
+    login: Option<Login>,
+    connection: Option<Private>,
+    /// Playlists still to sync.
+    outdated: VecDeque<String>,
+    failures: u32,
+}
+
+impl Worker {
+    fn emit(&self, event: LibraryEvent) {
+        self.events.try_send(event).ok();
+    }
+
+    fn handle(&mut self, request: Request) {
+        match request {
+            Request::LogIn => {
+                self.emit(LibraryEvent::LoggingIn);
+                match self.log_in() {
+                    Ok(()) => self.sync(),
+                    Err(error) => self.failed(error),
+                }
+            }
+            Request::Sync => self.sync(),
+            Request::SyncPlaylist(uri) => {
+                let syncing = !self.outdated.is_empty();
+                self.outdated.retain(|waiting| *waiting != uri);
+                if let Err(error) = self.sync_playlist(&uri) {
+                    self.emit(LibraryEvent::Notice(error.to_string()));
+                }
+                // That was the last one the sync was waiting for.
+                if syncing && self.outdated.is_empty() {
+                    self.emit(LibraryEvent::UpToDate);
+                }
+            }
+            Request::Open(remote) => {
+                let rows = self.connect().and_then(|spotify| match &remote {
+                    Remote::Album(uri) => spotify.album(uri),
+                    Remote::Artist(uri) => spotify.artist(uri),
+                    Remote::Search(query) => spotify.search(query),
+                });
+                let rows = rows.map_err(|error| error.to_string());
+                self.emit(LibraryEvent::Opened(remote, rows));
+            }
+            Request::Change(change) => {
+                let notice = match self.change(change) {
+                    Ok(done) => done.into(),
+                    Err(error) => format!("That didn't work: {error}"),
+                };
+                self.emit(LibraryEvent::Notice(notice));
+                // Even after a failure, so the app drops what it showed early.
+                self.emit(LibraryEvent::Changed);
+            }
+        }
+    }
+
+    fn log_in(&mut self) -> Result<(), Error> {
+        self.connection = None;
+        let (private, login) = private::log_in()?;
+        keychain::save(&login).map_err(Error::Other)?;
+        self.login = Some(login);
+        self.connection = Some(private);
+        Ok(())
+    }
+
+    fn connect(&mut self) -> Result<&mut Private, Error> {
+        let open = self.connection.take().filter(|open| !open.is_closed());
+        let connection = match open {
+            Some(open) => open,
+            None => {
+                if self.login.is_none() {
+                    self.login = keychain::load().map_err(Error::Other)?;
+                }
+                Private::connect(self.login.as_ref().ok_or(Error::LoggedOut)?)?
+            }
+        };
+        Ok(self.connection.insert(connection))
+    }
+
+    fn sync(&mut self) {
+        self.outdated.clear();
+        self.failures = 0;
+        match self.sync_lists() {
+            Ok(outdated) => {
+                self.outdated = outdated.into();
+                if self.outdated.is_empty() {
+                    self.emit(LibraryEvent::UpToDate);
+                }
+            }
+            Err(error) => self.failed(error),
+        }
+    }
+
+    /// Liked Songs and the list of playlists, but not what is in them.
+    fn sync_lists(&mut self) -> Result<Vec<String>, Error> {
+        let account = self.connect()?.account();
+        self.emit(LibraryEvent::Syncing);
+        self.store
+            .set_account(&account)
+            .map_err(|error| Error::Other(database_error(&error)))?;
+        self.with_source(|store, spotify, changed| {
+            sync_liked(store, spotify, changed)?;
+            let outdated = sync_playlists(store, spotify)?;
+            changed();
+            Ok(outdated)
+        })
+    }
+
+    fn sync_playlist(&mut self, uri: &str) -> Result<(), Error> {
+        self.with_source(|store, spotify, changed| sync_playlist(store, spotify, uri, changed))
+    }
+
+    fn next_playlist(&mut self) {
+        let Some(uri) = self.outdated.pop_front() else {
+            return;
+        };
+        match self.sync_playlist(&uri) {
+            Ok(()) => self.failures = 0,
+            // One broken playlist shouldn't stop the rest.
+            Err(Error::Other(_)) if self.failures + 1 < MAX_FAILURES => self.failures += 1,
+            Err(error) => {
+                self.outdated.clear();
+                return self.failed(error);
+            }
+        }
+        if self.outdated.is_empty() {
+            self.emit(LibraryEvent::UpToDate);
+        }
+    }
+
+    fn change(&mut self, change: Change) -> Result<&'static str, Error> {
+        let database = |error| Error::Other(database_error(&error));
+        match change {
+            Change::Like(track) => {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                let now = now.map_or(0, |time| time.as_secs() as i64);
+                self.connect()?.set_liked(&track.uri, Some(now))?;
+                self.store.set_liked(&track, Some(now)).map_err(database)?;
+                Ok("Added to Liked Songs")
+            }
+            Change::Unlike(track) => {
+                self.connect()?.set_liked(&track.uri, None)?;
+                self.store.set_liked(&track, None).map_err(database)?;
+                Ok("Removed from Liked Songs")
+            }
+            Change::Add { playlist, track } => {
+                self.connect()?.add_to_playlist(&playlist, &track)?;
+                self.sync_playlist(&playlist)?;
+                Ok("Added to playlist")
+            }
+            Change::Remove {
+                playlist,
+                track,
+                position,
+            } => {
+                self.connect()?
+                    .remove_from_playlist(&playlist, &track, position)?;
+                self.sync_playlist(&playlist)?;
+                Ok("Removed from playlist")
+            }
+        }
+    }
+
+    fn with_source<T>(
+        &mut self,
+        work: impl FnOnce(&mut Store, &mut Private, &dyn Fn()) -> Result<T, SyncError<Error>>,
+    ) -> Result<T, Error> {
+        self.connect()?;
+        let Some(spotify) = &mut self.connection else {
+            return Err(Error::LoggedOut);
+        };
+        let events = &self.events;
+        let changed = || {
+            events.try_send(LibraryEvent::Changed).ok();
+        };
+        work(&mut self.store, spotify, &changed).map_err(|error| match error {
+            SyncError::Source(error) => error,
+            SyncError::Store(error) => Error::Other(database_error(&error)),
+        })
+    }
+
+    fn failed(&mut self, error: Error) {
+        let event = match error {
+            Error::LoggedOut => {
+                self.login = None;
+                LibraryEvent::LoggedOut
+            }
+            Error::Other(reason) => LibraryEvent::Failed(reason),
+        };
+        self.emit(event);
     }
 }
 
 fn database_error(error: &impl std::fmt::Display) -> String {
     format!("Library database: {error}")
-}
-
-fn log_in() -> Result<Private, Error> {
-    let (private, login) = private::log_in()?;
-    keychain::save(&login).map_err(Error::Other)?;
-    Ok(private)
-}
-
-fn sync(store: &mut Store, mut private: Private, changed: impl FnMut()) -> Result<(), Error> {
-    store
-        .set_account(&private.account())
-        .map_err(SyncError::from)
-        .and_then(|()| sync_liked(store, &mut private, changed))
-        .map_err(|error| match error {
-            SyncError::Source(error) => error,
-            SyncError::Store(error) => Error::Other(database_error(&error)),
-        })
 }

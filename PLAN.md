@@ -47,7 +47,7 @@ Podcasts, audiobooks, lyrics, social features, downloads or offline playback, a 
 | UI           | GPUI through `gpui-kit`               | Native GPU rendering, no webview, full control of the look                       |
 | Audio        | Spotify Soloist as a child process    | Official player; librespot is refused audio keys on a growing number of accounts |
 | Private data | `librespot-core` session and spclient | Avoids reverse-engineering auth ourselves                                        |
-| Public data  | Web API, Personal tier                | Search, and a fallback for metadata                                              |
+| Public data  | Private API too, Web API if it breaks | The Web API needs its own app registration and a second login                    |
 | Storage      | SQLite (`rusqlite`) with FTS5         | Instant start, local search, library stays out of RAM                            |
 
 Versions on crates.io on 2026-12-28: `gpui` 0.3.0, `gpui-kit` 1.2.0, `librespot-core` 0.8.0, `rusqlite` 0.44.0.
@@ -88,7 +88,7 @@ The `spotify` crate has one gateway that picks a source per request:
 | ------------------------------- | ------------------------ | ------------------------ |
 | Liked Songs, playlists, folders | private API              | Web API, where supported |
 | Track, album, artist metadata   | private API              | Web API                  |
-| Search                          | local FTS5, then Web API | local results only       |
+| Search                          | local FTS5, then private API | local results only   |
 
 Treat private responses as unstable: parse leniently, log unknown shapes, and keep showing cached data when a call fails. Honor `Retry-After` on 429 responses. Check that every login belongs to the same account.
 
@@ -187,10 +187,11 @@ Each milestone ends with something that runs. Do not start the next until its "d
 
 ### M3: Playlists and search
 
-- [ ] Playlists and folders
-- [ ] Album and artist pages
-- [ ] FTS5 search as you type, with Web API results below
-- [ ] Like and unlike, add to and remove from playlist
+- [x] Playlists and folders
+- [x] Album and artist pages
+- [x] FTS5 search as you type, with Spotify's results below
+- [x] Like and unlike, add to and remove from playlist
+- [ ] Confirm the changes above with a real account
 
 **Done when:** it covers a normal day of listening without opening the official app.
 

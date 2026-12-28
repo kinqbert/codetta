@@ -1,7 +1,8 @@
 # Codetta
 
 A small, fast, native music client in Rust and GPUI. Early work: it shows your
-Liked Songs and plays them through Spotify's Soloist player. See [PLAN.md](PLAN.md).
+Liked Songs and playlists, searches Spotify, and plays through Spotify's Soloist
+player. See [PLAN.md](PLAN.md).
 
 ## Run
 
@@ -18,9 +19,21 @@ in for your library. The login is kept in the system keychain.
 macOS needs Xcode's command line tools (`xcode-select --install`). Linux needs
 the development packages listed in `.github/workflows/ci.yml`.
 
-Keys: `j`/`k` or arrows to move, Page Up/Down, Home/End, Enter to play, Space to
-pause, left/right to seek, `-`/`=` for volume, Cmd+R or Ctrl+R to sync, Cmd+Q or Ctrl+Q
-to quit.
+## Keys
+
+| Key                                      | Does                                             |
+| ---------------------------------------- | ------------------------------------------------ |
+| `j` `k`, arrows, Page Up/Down, Home/End  | Move                                             |
+| Enter                                    | Play the song, or open the playlist or album     |
+| Shift+Enter                              | Play the whole playlist, album or artist         |
+| Esc, Backspace                           | Go back                                          |
+| `h`, `p`                                 | Liked Songs, playlists                           |
+| `/`, Cmd+F or Ctrl+F                     | Search. Down or Enter moves to the results       |
+| `b`, `i`                                 | Go to the song's album, artist                   |
+| `f`                                      | Like or unlike                                   |
+| `a`, `x`                                 | Add to a playlist, remove from the open playlist |
+| Space, left/right, `-` `=`               | Pause, seek, volume                              |
+| Cmd+R or Ctrl+R, Cmd+Q or Ctrl+Q         | Sync, quit                                       |
 
 ## Test
 

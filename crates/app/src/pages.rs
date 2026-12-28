@@ -1,0 +1,584 @@
+//! What the list shows, and moving between pages.
+
+use std::{collections::HashSet, time::Duration};
+
+use codetta_core::{Playlist, Row, Track, store::Store};
+use codetta_spotify::{Change, Remote};
+use gpui_kit::{base::input::InputState, *};
+
+use crate::library::Library;
+
+/// Wait for a pause in typing before asking Spotify. Local results don't wait.
+const SEARCH_DELAY: Duration = Duration::from_millis(300);
+const NOTICE_TIME: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Page {
+    Liked,
+    Playlists,
+    /// The list of playlists again, to pick one for this track.
+    AddTo(Track),
+    Playlist(Playlist),
+    Album {
+        uri: String,
+        name: String,
+    },
+    /// Its name comes with the answer: tracks only have all artists in one text.
+    Artist(String),
+    Search(String),
+}
+
+impl Page {
+    pub fn title(&self) -> String {
+        match self {
+            Page::Liked => "Liked Songs".into(),
+            Page::Playlists => "Playlists".into(),
+            Page::AddTo(track) => format!("Add \u{201c}{}\u{201d} to…", track.title),
+            Page::Playlist(playlist) => playlist.name.clone(),
+            Page::Album { name, .. } => name.clone(),
+            Page::Artist(_) => "Artist".into(),
+            Page::Search(_) => "Search".into(),
+        }
+    }
+
+    /// What Spotify has to answer before the page is complete.
+    fn remote(&self) -> Option<Remote> {
+        match self {
+            Page::Album { uri, .. } => Some(Remote::Album(uri.clone())),
+            Page::Artist(uri) => Some(Remote::Artist(uri.clone())),
+            Page::Search(query) if !query.trim().is_empty() => Some(Remote::Search(query.clone())),
+            _ => None,
+        }
+    }
+
+    /// What to send to the player to play all of it.
+    fn context(&self) -> Option<(&str, &str)> {
+        match self {
+            Page::Playlist(playlist) => Some((&playlist.uri, &playlist.name)),
+            Page::Album { uri, name } => Some((uri, name)),
+            Page::Artist(uri) => Some((uri, "Artist")),
+            _ => None,
+        }
+    }
+}
+
+/// What the database knows about a page.
+pub struct Local {
+    rows: Vec<Row>,
+    liked: HashSet<String>,
+    /// A playlist whose tracks were not saved yet, or changed since.
+    outdated: bool,
+}
+
+fn read(store: &Store, page: &Page) -> Option<Local> {
+    let tracks = |tracks: Vec<Track>| tracks.into_iter().map(Row::Track).collect();
+    let rows = match page {
+        Page::Liked => tracks(store.liked_tracks().ok()?),
+        Page::Playlists | Page::AddTo(_) => {
+            let picking = matches!(page, Page::AddTo(_));
+            let mut playlists = store.playlists().ok()?;
+            playlists.retain(|playlist| !picking || playlist.editable);
+            playlists.into_iter().map(Row::Playlist).collect()
+        }
+        Page::Playlist(playlist) => tracks(store.playlist_tracks(&playlist.uri).ok()?),
+        Page::Search(query) => tracks(store.search(query).ok()?),
+        Page::Album { .. } | Page::Artist(_) => Vec::new(),
+    };
+    let outdated = match page {
+        Page::Playlist(playlist) => store.outdated_playlists().ok()?.contains(&playlist.uri),
+        _ => false,
+    };
+    Some(Local {
+        rows,
+        liked: store.liked_uris().ok()?,
+        outdated,
+    })
+}
+
+impl Library {
+    pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        // The demo only has the one page.
+        if page == self.page || self.database.is_none() {
+            return;
+        }
+        let left = std::mem::replace(&mut self.page, page);
+        self.history.push((left, self.selected));
+        self.enter_page(0, cx);
+    }
+
+    /// Goes back one page. Returns false at the start.
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((page, selected)) = self.history.pop() else {
+            return false;
+        };
+        if let Page::Search(query) = &page {
+            let query = query.clone();
+            self.search
+                .update(cx, |search, cx| search.set_value(query, window, cx));
+        }
+        self.page = page;
+        self.enter_page(selected, cx);
+        true
+    }
+
+    fn enter_page(&mut self, selected: usize, cx: &mut Context<Self>) {
+        self.selected = selected;
+        self.local = Vec::new();
+        self.remote = Vec::new();
+        self.rows = Vec::new();
+        self.asked_outdated = false;
+        self.ask_spotify(Duration::ZERO, cx);
+        self.load(cx);
+    }
+
+    fn ask_spotify(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.loading = self.page.remote().filter(|_| self.service.is_some());
+        let Some(remote) = self.loading.clone() else {
+            self.asking = None;
+            return;
+        };
+        // Replacing the task drops a question that is no longer interesting.
+        self.asking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, _| {
+                if let Some(service) = &this.service {
+                    service.open(remote);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    pub fn answered(
+        &mut self,
+        remote: Remote,
+        rows: Result<Vec<Row>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loading.as_ref() != Some(&remote) {
+            return;
+        }
+        self.loading = None;
+        match rows {
+            Ok(rows) => self.remote = rows,
+            Err(reason) => self.show_notice(format!("Spotify didn't answer: {reason}"), cx),
+        }
+        self.combine(cx);
+        cx.notify();
+    }
+
+    pub fn show_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.database.is_none() {
+            return;
+        }
+        if !matches!(self.page, Page::Search(_)) {
+            self.search
+                .update(cx, |search, cx| search.set_value("", window, cx));
+            self.open_page(Page::Search(String::new()), cx);
+        }
+        let focus = self.search.focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    pub fn search_changed(&mut self, search: &Entity<InputState>, cx: &mut Context<Self>) {
+        let text = search.read(cx).value().to_string();
+        let Page::Search(query) = &mut self.page else {
+            return;
+        };
+        if *query == text {
+            return;
+        }
+        *query = text;
+        self.selected = 0;
+        self.remote = Vec::new();
+        self.load(cx);
+        self.ask_spotify(SEARCH_DELAY, cx);
+    }
+
+    /// Reads the current page from the database, off the UI thread.
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        let Some(database) = self.database.clone() else {
+            return;
+        };
+        let page = self.page.clone();
+        let read = cx.background_executor().spawn({
+            let page = page.clone();
+            async move { read(&Store::open_existing(&database).ok()?, &page) }
+        });
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            if let Some(local) = read.await {
+                this.update(cx, |this, cx| {
+                    if this.page == page {
+                        this.show(local, cx);
+                    }
+                })
+                .ok();
+            }
+        }));
+    }
+
+    fn show(&mut self, local: Local, cx: &mut Context<Self>) {
+        self.local = local.rows;
+        self.liked = local.liked;
+        if let (true, false, Page::Playlist(playlist), Some(service)) = (
+            local.outdated,
+            self.asked_outdated,
+            &self.page,
+            &self.service,
+        ) {
+            self.asked_outdated = true;
+            service.sync_playlist(playlist.uri.clone());
+        }
+        self.combine(cx);
+        if !self.rows.is_empty()
+            && let Some(started) = self.timing.take()
+        {
+            let count = self.rows.len();
+            println!("{count} tracks after {} ms", started.elapsed().as_millis());
+        }
+        cx.notify();
+    }
+
+    /// Puts local and remote rows together, and keeps the same row selected.
+    fn combine(&mut self, cx: &mut Context<Self>) {
+        let mut rows = self.local.clone();
+        if !self.remote.is_empty() {
+            let known: HashSet<_> = self.local.iter().map(Row::uri).collect();
+            let mut remote = self.remote.clone();
+            remote.retain(|row| matches!(row, Row::Heading(_)) || !known.contains(row.uri()));
+            if matches!(self.page, Page::Search(_)) && !remote.is_empty() {
+                if !rows.is_empty() {
+                    rows.insert(0, Row::Heading("In your library".into()));
+                }
+                rows.push(Row::Heading("On Spotify".into()));
+            }
+            rows.append(&mut remote);
+        }
+        // At the top, stay at the top, so new songs come into view.
+        let first = rows.iter().position(Row::selectable).unwrap_or(0);
+        let old = self.rows.get(self.selected).filter(|_| self.selected > 0);
+        self.selected = match old {
+            // The same place first: a playlist can have a track twice.
+            Some(old) if rows.get(self.selected).map(Row::uri) == Some(old.uri()) => self.selected,
+            Some(old) => rows
+                .iter()
+                .position(|row| row.selectable() && row.uri() == old.uri())
+                .unwrap_or(first),
+            // Just opened, and `selected` is where we were last time. Wait for
+            // the rest of the page before giving up on it.
+            None if self.loading.is_some() => self.selected.max(first),
+            None => self.selected.min(rows.len().saturating_sub(1)).max(first),
+        };
+        if self.rows.is_empty() {
+            self.scroll
+                .scroll_to_item(self.selected, ScrollStrategy::Center);
+        }
+        self.rows = rows;
+        self.find_playing_cover(cx);
+    }
+
+    /// Enter, or a double click.
+    pub fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(self.selected).cloned() else {
+            return;
+        };
+        match (row, &self.page) {
+            (Row::Playlist(playlist), Page::AddTo(track)) => {
+                let change = Change::Add {
+                    playlist: playlist.uri,
+                    track: track.uri.clone(),
+                };
+                self.change(change);
+                self.go_back(window, cx);
+            }
+            (Row::Playlist(playlist), _) if !playlist.folder => {
+                self.open_page(Page::Playlist(playlist), cx);
+            }
+            (Row::Album(album), _) => {
+                let (uri, name) = (album.uri, album.title);
+                self.open_page(Page::Album { uri, name }, cx);
+            }
+            (Row::Track(track), _) => self.play_track(&track, cx),
+            _ => {}
+        }
+    }
+
+    /// Plays a whole playlist, album or artist: the selected one, or else the
+    /// one we are in.
+    pub fn play_all(&mut self, cx: &mut Context<Self>) {
+        let context = match self.rows.get(self.selected) {
+            Some(Row::Playlist(playlist)) if !playlist.folder => {
+                Some((&*playlist.uri, &*playlist.name))
+            }
+            Some(Row::Album(album)) => Some((&*album.uri, &*album.title)),
+            _ => self.page.context(),
+        };
+        if let Some((uri, name)) = context.map(|(uri, name)| (uri.to_owned(), name.to_owned())) {
+            self.play_context(uri, name, cx);
+        }
+    }
+
+    pub fn open_album(&mut self, cx: &mut Context<Self>) {
+        if let Some(track) = self
+            .selected_track()
+            .filter(|track| !track.album_uri.is_empty())
+        {
+            let (uri, name) = (track.album_uri.clone(), track.album.clone());
+            self.open_page(Page::Album { uri, name }, cx);
+        }
+    }
+
+    pub fn open_artist(&mut self, cx: &mut Context<Self>) {
+        if let Some(track) = self
+            .selected_track()
+            .filter(|track| !track.artist_uri.is_empty())
+        {
+            self.open_page(Page::Artist(track.artist_uri.clone()), cx);
+        }
+    }
+
+    pub fn toggle_liked(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.selected_track().cloned() else {
+            return;
+        };
+        if self.service.is_none() {
+            return;
+        }
+        // Shown at once. If Spotify refuses, the next read puts it back.
+        let change = if self.liked.remove(&track.uri) {
+            Change::Unlike(track)
+        } else {
+            self.liked.insert(track.uri.clone());
+            Change::Like(track)
+        };
+        self.change(change);
+        cx.notify();
+    }
+
+    pub fn add_to(&mut self, cx: &mut Context<Self>) {
+        if let Some(track) = self.selected_track().cloned() {
+            self.open_page(Page::AddTo(track), cx);
+        }
+    }
+
+    pub fn remove_from_playlist(&mut self, cx: &mut Context<Self>) {
+        let (Page::Playlist(playlist), Some(track)) = (&self.page, self.selected_track()) else {
+            return;
+        };
+        if !playlist.editable || self.service.is_none() {
+            return self.show_notice("You can't change this playlist".into(), cx);
+        }
+        let change = Change::Remove {
+            playlist: playlist.uri.clone(),
+            track: track.uri.clone(),
+            position: self.selected,
+        };
+        self.change(change);
+        self.rows.remove(self.selected);
+        self.select(self.selected, cx);
+    }
+
+    fn change(&self, change: Change) {
+        if let Some(service) = &self.service {
+            service.change(change);
+        }
+    }
+
+    fn selected_track(&self) -> Option<&Track> {
+        match self.rows.get(self.selected)? {
+            Row::Track(track) => Some(track),
+            _ => None,
+        }
+    }
+
+    pub fn show_notice(&mut self, notice: String, cx: &mut Context<Self>) {
+        self.notice = Some(notice);
+        self.notice_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_TIME).await;
+            this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs, process};
+
+    use codetta_core::{Playlist, Row, Track, demo, store::Store, sync::ListedPlaylist};
+    use codetta_spotify::Remote;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext, base};
+
+    use super::Page;
+    use crate::{
+        Options,
+        library::{Library, bind_keys},
+    };
+
+    fn song(index: u32, title: &str) -> Track {
+        Track {
+            title: title.into(),
+            album_uri: format!("spotify:album:{index}"),
+            artist_uri: format!("spotify:artist:{index}"),
+            cover: None,
+            ..demo::track(index)
+        }
+    }
+
+    /// Two liked songs, and a playlist of three in a folder.
+    fn open<'a>(
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Library>, &'a mut VisualTestContext) {
+        let folder = env::temp_dir().join(format!("codetta-{name}-{}", process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let database = folder.join("library.db");
+        let mut store = Store::open(&database).unwrap();
+        let songs = [song(1, "Harbour"), song(2, "Hollow"), song(3, "Meadow")];
+        store.save_tracks(&songs).unwrap();
+        store.set_liked(&songs[0], Some(2)).unwrap();
+        store.set_liked(&songs[1], Some(1)).unwrap();
+        let entry = |uri: &str, folder, depth, editable| ListedPlaylist {
+            playlist: Playlist {
+                uri: uri.into(),
+                name: uri.into(),
+                folder,
+                depth,
+                editable,
+            },
+            revision: "1".into(),
+        };
+        store
+            .replace_playlists(&[
+                entry("folder", true, 0, false),
+                entry("mine", false, 1, true),
+                entry("theirs", false, 0, false),
+            ])
+            .unwrap();
+        let uris = songs.map(|song| song.uri);
+        store.replace_playlist_tracks("mine", &uris).unwrap();
+
+        cx.update(|cx| {
+            base::init(cx);
+            bind_keys(cx);
+        });
+        let options = Options {
+            demo: true,
+            tracks: 0,
+            cover_mb: 1,
+            bench: None,
+            empty: false,
+            timing: None,
+        };
+        let (library, cx) = cx.add_window_view(|window, cx| Library::new(&options, window, cx));
+        library.update(cx, |library, cx| {
+            library.database = Some(database);
+            library.load(cx);
+        });
+        cx.run_until_parked();
+        (library, cx)
+    }
+
+    fn titles(library: &Entity<Library>, cx: &mut VisualTestContext) -> Vec<String> {
+        cx.run_until_parked();
+        library.read_with(cx, |library, _| {
+            let title = |row: &Row| match row {
+                Row::Track(track) => track.title.clone(),
+                Row::Playlist(playlist) => playlist.name.clone(),
+                Row::Album(album) => album.title.clone(),
+                Row::Heading(name) => format!("# {name}"),
+            };
+            library.rows.iter().map(title).collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn goes_into_a_playlist_and_back(cx: &mut TestAppContext) {
+        let (library, cx) = open("playlists", cx);
+        assert_eq!(titles(&library, cx), ["Harbour", "Hollow"]);
+        cx.simulate_keystrokes("j p");
+        assert_eq!(titles(&library, cx), ["folder", "mine", "theirs"]);
+        // The folder is not selectable, so this opens the first playlist.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(titles(&library, cx), ["Harbour", "Hollow", "Meadow"]);
+        cx.simulate_keystrokes("escape escape");
+        assert_eq!(titles(&library, cx), ["Harbour", "Hollow"]);
+        library.read_with(cx, |library, _| assert_eq!(library.selected, 1));
+    }
+
+    #[gpui_kit::test]
+    fn searches_while_typing(cx: &mut TestAppContext) {
+        let (library, cx) = open("search", cx);
+        cx.simulate_keystrokes("/");
+        cx.run_until_parked();
+        // These letters are all shortcuts in the list.
+        cx.simulate_input("h");
+        assert_eq!(titles(&library, cx), ["Harbour", "Hollow"]);
+        cx.simulate_input("o");
+        assert_eq!(titles(&library, cx), ["Hollow"]);
+
+        // Spotify answers with one we have and one we don't.
+        library.update(cx, |library, cx| {
+            let answer = |text: &str| Remote::Search(text.into());
+            library.loading = Some(answer("ho"));
+            library.answered(answer("h"), Ok(vec![Row::Heading("late".into())]), cx);
+            let rows = vec![
+                Row::Track(song(2, "Hollow")),
+                Row::Track(song(9, "Horizon")),
+            ];
+            library.answered(answer("ho"), Ok(rows), cx);
+        });
+        let expected = ["# In your library", "Hollow", "# On Spotify", "Horizon"];
+        assert_eq!(titles(&library, cx), expected);
+
+        // Into the results, over the heading, to that album and back.
+        cx.simulate_keystrokes("down j b");
+        cx.run_until_parked();
+        library.read_with(cx, |library, _| {
+            let uri = "spotify:album:9".to_owned();
+            assert!(matches!(&library.page, Page::Album { uri: album, .. } if *album == uri));
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(titles(&library, cx), ["Hollow"]);
+        cx.simulate_keystrokes("/ escape");
+        assert_eq!(titles(&library, cx), ["Harbour", "Hollow"]);
+    }
+
+    #[gpui_kit::test]
+    fn returns_to_the_same_place_on_a_remote_page(cx: &mut TestAppContext) {
+        let (library, cx) = open("remote", cx);
+        cx.simulate_keystrokes("i");
+        cx.run_until_parked();
+        let answer = |library: &mut Library, cx: &mut gpui_kit::Context<Library>| {
+            let remote = Remote::Artist("spotify:artist:1".into());
+            library.loading = Some(remote.clone());
+            // The database answers first, with nothing.
+            library.load(cx);
+            let mut rows = vec![Row::Heading("Popular".into())];
+            rows.extend((10..15).map(|index| Row::Track(song(index, "Song"))));
+            library.answered(remote, Ok(rows), cx);
+        };
+        library.update(cx, answer);
+        cx.simulate_keystrokes("j j j b");
+        cx.run_until_parked();
+        library.update_in(cx, |library, window, cx| {
+            library.go_back(window, cx);
+            answer(library, cx);
+        });
+        cx.run_until_parked();
+        library.read_with(cx, |library, _| assert_eq!(library.selected, 4));
+    }
+
+    #[gpui_kit::test]
+    fn offers_only_playlists_that_can_change(cx: &mut TestAppContext) {
+        let (library, cx) = open("adding", cx);
+        cx.simulate_keystrokes("a");
+        assert_eq!(titles(&library, cx), ["mine"]);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(titles(&library, cx), ["Harbour", "Hollow"]);
+    }
+}

@@ -48,6 +48,8 @@ pub fn track(index: u32) -> Track {
         album: format!("{} {}", pick(&NOUNS, r >> 24), 1 + (r >> 32) % 9),
         duration_ms: (110 + ((r >> 40) % 260) as u32) * 1000,
         cover: Some(CoverId::Demo(index)),
+        album_uri: String::new(),
+        artist_uri: String::new(),
     }
 }
 
