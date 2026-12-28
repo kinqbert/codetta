@@ -28,7 +28,7 @@ Measure RAM as the **Memory** column in Activity Monitor (physical footprint), n
 
 ### Audience
 
-One user, on one Mac and one Linux PC. No public releases, so no signing, notarization or polished onboarding.
+First the author, on one Mac and one Linux PC; their habits decide when needs conflict. Others who build it from the repository are welcome, so the app should explain itself. No public releases, so no signing or notarization. [PRODUCT.md](PRODUCT.md) says more.
 
 ### Not in v1
 
