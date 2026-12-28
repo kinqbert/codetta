@@ -65,7 +65,6 @@ actions!(
         PlayAll,
         Back,
         Search,
-        LeaveSearch,
         FocusList,
         ShowLiked,
         ShowPlaylists,
@@ -118,7 +117,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("x", Remove, context),
         // From the search field into the results, and out of it.
         KeyBinding::new("down", FocusList, Some("Search > Input")),
-        KeyBinding::new("escape", LeaveSearch, Some("Search > Input")),
+        KeyBinding::new("escape", Back, Some("Search > Input")),
         KeyBinding::new("cmd-r", Sync, context),
         KeyBinding::new("ctrl-r", Sync, context),
     ]);
@@ -137,7 +136,7 @@ pub struct Library {
     pub liked: HashSet<String>,
     pub selected: usize,
     pub scroll: UniformListScrollHandle,
-    focus: FocusHandle,
+    pub focus: FocusHandle,
     pub search: Entity<InputState>,
     pub notice: Option<String>,
     pub notice_timer: Option<Task<()>>,
@@ -665,20 +664,14 @@ impl Render for Library {
             .on_action(cx.listener(|this, _: &LogIn, _, _| this.log_in()))
             .on_action(cx.listener(|this, _: &Sync, _, _| this.sync()))
             .on_action(cx.listener(|this, _: &PlayAll, _, cx| this.play_all(cx)))
-            .on_action(cx.listener(|this, _: &Back, window, cx| {
-                this.go_back(window, cx);
-            }))
+            .on_action(cx.listener(|this, _: &Back, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &Search, window, cx| this.show_search(window, cx)))
-            .on_action(cx.listener(|this, _: &LeaveSearch, window, cx| {
-                window.focus(&this.focus, cx);
-                this.go_back(window, cx);
-            }))
             .on_action(cx.listener(|this, _: &FocusList, window, cx| {
                 window.focus(&this.focus, cx);
             }))
-            .on_action(cx.listener(|this, _: &ShowLiked, _, cx| this.open_page(Page::Liked, cx)))
-            .on_action(cx.listener(|this, _: &ShowPlaylists, _, cx| {
-                this.open_page(Page::Playlists, cx);
+            .on_action(cx.listener(|this, _: &ShowLiked, window, cx| this.go_home(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowPlaylists, window, cx| {
+                this.show_playlists(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenAlbum, _, cx| this.open_album(cx)))
             .on_action(cx.listener(|this, _: &OpenArtist, _, cx| this.open_artist(cx)))

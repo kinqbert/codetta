@@ -106,11 +106,32 @@ impl Library {
         self.enter_page(0, cx);
     }
 
-    /// Goes back one page. Returns false at the start.
-    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Liked Songs is home: nothing is behind it.
+    pub fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.truncate(1);
+        self.go_back(window, cx);
+    }
+
+    /// Always one step from home, however we got here.
+    pub fn show_playlists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Playlists || self.database.is_none() {
+            return;
+        }
+        // The search field may have the focus, and it is about to go away.
+        window.focus(&self.focus, cx);
+        if self.history.is_empty() {
+            self.history.push((Page::Liked, self.selected));
+        }
+        self.history.truncate(1);
+        self.page = Page::Playlists;
+        self.enter_page(0, cx);
+    }
+
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((page, selected)) = self.history.pop() else {
-            return false;
+            return;
         };
+        window.focus(&self.focus, cx);
         if let Page::Search(query) = &page {
             let query = query.clone();
             self.search
@@ -118,7 +139,6 @@ impl Library {
         }
         self.page = page;
         self.enter_page(selected, cx);
-        true
     }
 
     fn enter_page(&mut self, selected: usize, cx: &mut Context<Self>) {
@@ -508,6 +528,30 @@ mod tests {
         cx.simulate_keystrokes("escape escape");
         assert_eq!(titles(&library, cx), ["Harbour", "Hollow"]);
         library.read_with(cx, |library, _| assert_eq!(library.selected, 1));
+    }
+
+    #[gpui_kit::test]
+    fn liked_songs_is_home(cx: &mut TestAppContext) {
+        let (library, cx) = open("home", cx);
+        cx.simulate_keystrokes("j p h p h p");
+        assert_eq!(titles(&library, cx), ["folder", "mine", "theirs"]);
+        cx.simulate_keystrokes("escape");
+        library.read_with(cx, |library, _| {
+            assert_eq!(library.page, Page::Liked);
+            assert_eq!(library.selected, 1);
+            assert!(library.history.is_empty());
+        });
+        // Leaving the search field with the mouse gives the keys back.
+        for leave in [Library::go_home, Library::show_playlists] {
+            cx.simulate_keystrokes("/");
+            library.update_in(cx, leave);
+            cx.run_until_parked();
+            cx.simulate_keystrokes("p");
+            library.read_with(cx, |library, _| {
+                assert_eq!(library.page, Page::Playlists);
+                assert_eq!(library.history.len(), 1);
+            });
+        }
     }
 
     #[gpui_kit::test]
