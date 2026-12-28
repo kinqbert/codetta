@@ -22,6 +22,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 5] = [
             ("-   =", "Volume"),
             ("⇧S", "Shuffle"),
             ("⇧R", "Repeat all, one, off"),
+            ("⇧V", "Larger or smaller player"),
         ],
     ),
     (
@@ -49,7 +50,6 @@ const GROUPS: [(&str, &[(&str, &str)]); 5] = [
             ("Y", "History"),
             ("/", "Search"),
             ("C", "Find the song that plays"),
-            ("⇧V", "The song view, in its own window"),
             ("Esc", "Back"),
         ],
     ),

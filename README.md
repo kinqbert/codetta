@@ -53,15 +53,14 @@ Linux. Quit Codetta and run it again to update.
 | `?`                                      | Show the keys in the app                         |
 | `y`                                      | History                                          |
 | `c`                                      | Find the song that plays on this page            |
-| Shift+V                                  | The song view, in its own window                 |
+| Shift+V                                  | Make the player larger or smaller                |
 | Space, left/right, `-` `=`               | Pause, seek, volume                              |
 | Cmd+R or Ctrl+R, Cmd+Q or Ctrl+Q         | Sync, quit                                       |
 
 Click an artist or album name to open its page.
 
-The song view shows what plays with a large cover, for a second screen: it opens there if
-you have one. Click the cover in the player bar, or press Shift+V. In that window the
-player's keys work, F11 or Ctrl+Cmd+F fills the screen, and Esc closes it.
+Click the cover in the player bar, or press Shift+V, for a taller player with a large
+cover. The same again makes it small.
 
 Media keys and the system's own player controls work too, once a song has played.
 

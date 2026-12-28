@@ -25,7 +25,6 @@ use gpui_kit::{prelude::*, *};
 use instance::Instance;
 use library::Library;
 use playback::Playback;
-use song::SongView;
 
 actions!(codetta, [Quit, CloseWindow]);
 
@@ -112,9 +111,7 @@ impl Global for Shell {}
 /// Brings the window to the front, or opens it again.
 fn show_window(cx: &mut App) {
     cx.activate(true);
-    let mut windows = cx.windows().into_iter();
-    // The song view can be open without this one.
-    if let Some(window) = windows.find(|window| window.downcast::<SongView>().is_none()) {
+    if let Some(window) = cx.windows().first() {
         window
             .update(cx, |_, window, _| window.activate_window())
             .ok();
@@ -203,13 +200,11 @@ fn main() {
         ]);
         base::init(cx);
         library::bind_keys(cx);
-        song::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &CloseWindow, cx| {
             // The window is busy with the key press right now.
             cx.defer(|cx| {
-                let window = cx.active_window().or(cx.windows().first().copied());
-                if let Some(window) = window {
+                if let Some(window) = cx.windows().first() {
                     window
                         .update(cx, |_, window, _| window.remove_window())
                         .ok();

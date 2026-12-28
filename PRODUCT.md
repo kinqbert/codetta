@@ -44,8 +44,9 @@ Codetta draws its interface natively, keeps the library in a local database, and
 
 ## Capabilities and Constraints
 
-- **Pages:** Liked Songs (home), playlists and folders, playlist, album, artist, search, queue, history. The song that plays also has a view in its own window.
+- **Pages:** Liked Songs (home), playlists and folders, playlist, album, artist, search, queue, history.
 - **Playback:** play, pause, seek, volume, next, previous, shuffle, repeat all or one.
+- **Player:** a bar, or a tall version of it with a large cover.
 - **Library:** like and unlike, add to and remove from playlists.
 - **Keyboard:** every action must be reachable from it. Actions that are easy to trigger by accident go on Shift. The current keys are in [README.md](README.md).
 - **Budgets:** app memory under 120 MB, usable library within 500 ms of a cold start, about 0% CPU when paused and idle. PLAN.md has the full table.

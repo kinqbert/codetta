@@ -1,12 +1,12 @@
 //! The bar at the bottom.
 
-use codetta_core::{Row, clock, queue::Repeat};
+use codetta_core::{Row, Track, clock, queue::Repeat};
 use codetta_player::Status;
 use gpui_kit::{prelude::*, *};
 
 use crate::{
     library::{
-        ChangeRepeat, FindPlaying, Library, NARROW, Next, Previous, ShowSong, TogglePause,
+        ChangeRepeat, FindPlaying, Library, NARROW, Next, Previous, TogglePause, TogglePlayer,
         ToggleShuffle, cover_box,
     },
     pages::Page,
@@ -54,15 +54,8 @@ impl Library {
         };
         let volume = format!("vol {}", playback.volume);
         let buttons = controls(playback, px(28.0), width >= TINY, rgb(theme::MUTED));
-        // The player can be on a song that isn't from our queue.
-        let current = playback.queue().current().filter(|current| {
-            let playing = playback.track.as_ref();
-            playing.is_some_and(|track| track.uri == current.uri)
-        });
-        let artist_page = current
-            .map(|track| track.artist_uri.clone())
-            .filter(|uri| !uri.is_empty() && detail == artist)
-            .map(Page::Artist);
+        let is_artist = detail == artist;
+        let artist_page = self.playing_artist(cx).filter(|_| is_artist);
         let detail = match artist_page {
             Some(page) => self
                 .link("artist", detail, page, None, cx)
@@ -109,11 +102,11 @@ impl Library {
                         cover_box(cover)
                             .id("cover")
                             .role(Role::Button)
-                            .aria_label("Open the song view")
+                            .aria_label("Make the player larger")
                             .cursor_pointer()
-                            .tooltip(tip("Open the song view", "⇧V"))
+                            .tooltip(tip("Make the player larger", "⇧V"))
                             .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(ShowSong), cx);
+                                window.dispatch_action(Box::new(TogglePlayer), cx);
                             }),
                     )
                     .child(
@@ -160,6 +153,19 @@ impl Library {
             )
     }
 
+    /// What plays, if it is from our queue. It can be from another device.
+    pub fn playing_track<'a>(&self, cx: &'a App) -> Option<&'a Track> {
+        let playback = self.playback.read(cx);
+        let playing = playback.track.as_ref()?;
+        let current = playback.queue().current()?;
+        (current.uri == playing.uri).then_some(current)
+    }
+
+    pub fn playing_artist(&self, cx: &App) -> Option<Page> {
+        let uri = &self.playing_track(cx)?.artist_uri;
+        (!uri.is_empty()).then(|| Page::Artist(uri.clone()))
+    }
+
     /// Shows a setting that has no room in the player bar.
     pub fn tell(&mut self, setting: Setting, window: &Window, cx: &mut Context<Self>) {
         let width = window.viewport_size().width;
@@ -169,7 +175,9 @@ impl Library {
             Setting::Repeat => (TINY, repeat_label(playback).into()),
             Setting::Volume => (NARROW, format!("Volume {}", playback.volume)),
         };
-        if width < hidden_below {
+        // The tall player always shows these two.
+        let shown = self.is_tall(cx) && !matches!(setting, Setting::Volume);
+        if width < hidden_below && !shown {
             self.show_notice(notice, cx);
         }
     }

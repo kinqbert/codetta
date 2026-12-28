@@ -1,10 +1,12 @@
 //! The main view: a status line, a virtualized track list and the player bar.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     fs,
     ops::Range,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -29,7 +31,7 @@ use crate::{
     picture::Picture,
     playback::{Playback, Stage, library_file},
     player_bar::Setting,
-    song, theme,
+    theme,
 };
 
 const ROW: f32 = 44.0;
@@ -93,7 +95,7 @@ actions!(
         ShowHistory,
         ToggleKeys,
         FindPlaying,
-        ShowSong,
+        TogglePlayer,
         PlayPage,
         ToggleAbout
     ]
@@ -151,7 +153,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-r", ChangeRepeat, context),
         KeyBinding::new("y", ShowHistory, context),
         KeyBinding::new("c", FindPlaying, context),
-        KeyBinding::new("shift-v", ShowSong, context),
+        KeyBinding::new("shift-v", TogglePlayer, context),
         KeyBinding::new("m", ToggleAbout, context),
         KeyBinding::new("?", ToggleKeys, context),
         KeyBinding::new("?", ToggleKeys, Some("Keys")),
@@ -181,6 +183,12 @@ pub struct Library {
     /// What stands above the rows, on pages about one thing.
     pub header: Option<Header>,
     pub picture: Entity<Picture>,
+    /// The player is tall, with a large cover.
+    pub tall: bool,
+    pub song_picture: Entity<Picture>,
+    /// Where the tall player drew its progress bar, to know what a click on it
+    /// means.
+    pub bar: Rc<Cell<Bounds<Pixels>>>,
     /// All of the biography is on screen, not just the start.
     pub more: bool,
     /// What we are waiting for Spotify to tell us.
@@ -258,7 +266,10 @@ impl Library {
         .detach();
 
         let picture = cx.new(|_| Picture::new(false));
-        cx.observe(&picture, |_, _, cx| cx.notify()).detach();
+        let song_picture = cx.new(|_| Picture::new(true));
+        for picture in [&picture, &song_picture] {
+            cx.observe(picture, |_, _, cx| cx.notify()).detach();
+        }
 
         let mut account = LibraryEvent::UpToDate;
         let (mut service, mut loader) = (None, None);
@@ -294,6 +305,9 @@ impl Library {
             remote: Vec::new(),
             header: None,
             picture,
+            tall: false,
+            song_picture,
+            bar: Rc::default(),
             more: false,
             loading: None,
             liked: HashSet::new(),
@@ -846,6 +860,12 @@ impl Render for Library {
         let cover = self.header.as_ref().and_then(|header| header.cover);
         let loader = self.playback.read(cx).cover_loader.clone();
         self.picture.update(cx, |picture, cx| {
+            picture.show(cover, loader.clone(), window, cx);
+        });
+        let tall = self.is_tall(cx);
+        let cover = self.playing_track(cx).filter(|_| tall);
+        let cover = cover.and_then(|track| track.cover);
+        self.song_picture.update(cx, |picture, cx| {
             picture.show(cover, loader, window, cx);
         });
         let width = window.viewport_size().width;
@@ -955,9 +975,7 @@ impl Render for Library {
                 this.open_page(Page::History, cx);
             }))
             .on_action(cx.listener(|this, _: &FindPlaying, _, cx| this.find_playing(cx)))
-            .on_action(cx.listener(|this, _: &ShowSong, window, cx| {
-                song::open(this.playback.clone(), window, cx);
-            }))
+            .on_action(cx.listener(|this, _: &TogglePlayer, _, cx| this.toggle_player(cx)))
             .on_action(cx.listener(|this, _: &PlayPage, _, cx| this.play_page(cx)))
             .on_action(cx.listener(|this, _: &ToggleAbout, _, cx| {
                 this.more = !this.more;
@@ -1029,7 +1047,10 @@ impl Render for Library {
                     }),
             )
             .children(self.panel(cx))
-            .child(self.player_bar(width, cx))
+            .child(match tall {
+                true => self.tall_player(window, cx),
+                false => self.player_bar(width, cx),
+            })
     }
 }
 

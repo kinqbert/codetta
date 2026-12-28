@@ -222,10 +222,8 @@ The palette, keybindings and themes are on hold: M6 comes first.
 - [x] Local listening history
 - [ ] Confirm the three above with the real Soloist
 - [x] Overviews on album and artist pages, and names that lead to them
-- [x] A song view in its own window, for a second screen
-- [ ] Confirm the two above with a real account and two screens
+- [x] A tall version of the player, with a large cover
 - [ ] Filter and sort the current list
-- [ ] Song radio, also for when the queue runs out
 - [ ] Saved albums, followed artists and their new releases
 - [ ] Smart playlists from the history
 - [ ] Several queues
