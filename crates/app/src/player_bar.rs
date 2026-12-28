@@ -6,9 +6,10 @@ use gpui_kit::{prelude::*, *};
 
 use crate::{
     library::{
-        ChangeRepeat, FindPlaying, Library, NARROW, Next, Previous, TogglePause, ToggleShuffle,
-        cover_box,
+        ChangeRepeat, FindPlaying, Library, NARROW, Next, Previous, ShowSong, TogglePause,
+        ToggleShuffle, cover_box,
     },
+    pages::Page,
     panels::tip,
     playback::{Playback, Stage},
     theme,
@@ -44,7 +45,7 @@ impl Library {
         let detail = match (&playback.message, &playback.stage) {
             (Some(message), _) => message.clone(),
             (None, Stage::Starting) => "Starting Soloist…".into(),
-            _ => artist,
+            _ => artist.clone(),
         };
         let time = match (duration, playback.status) {
             (0, _) => String::new(),
@@ -52,24 +53,22 @@ impl Library {
             _ => format!("{} / {}", clock(position), clock(duration)),
         };
         let volume = format!("vol {}", playback.volume);
-        let (play_icon, play_label) = match playback.advancing() || playback.plays_when_ready() {
-            true => (PAUSE, "Pause"),
-            false => (PLAY, "Play"),
+        let buttons = controls(playback, px(28.0), width >= TINY, rgb(theme::MUTED));
+        // The player can be on a song that isn't from our queue.
+        let current = playback.queue().current().filter(|current| {
+            let playing = playback.track.as_ref();
+            playing.is_some_and(|track| track.uri == current.uri)
+        });
+        let artist_page = current
+            .map(|track| track.artist_uri.clone())
+            .filter(|uri| !uri.is_empty() && detail == artist)
+            .map(Page::Artist);
+        let detail = match artist_page {
+            Some(page) => self
+                .link("artist", detail, page, None, cx)
+                .into_any_element(),
+            None => div().truncate().child(detail).into_any_element(),
         };
-        let shuffle = control(
-            SHUFFLE,
-            shuffle_label(playback),
-            "⇧S",
-            playback.queue().shuffle(),
-            ToggleShuffle,
-        );
-        let repeat = playback.queue().repeat();
-        let icon = match repeat {
-            Repeat::One => REPEAT_ONE,
-            _ => REPEAT,
-        };
-        let on = repeat != Repeat::Off;
-        let repeat = control(icon, repeat_label(playback), "⇧R", on, ChangeRepeat);
         let cover = self.cover_of_playing();
 
         div()
@@ -106,7 +105,17 @@ impl Library {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(cover_box(cover))
+                    .child(
+                        cover_box(cover)
+                            .id("cover")
+                            .role(Role::Button)
+                            .aria_label("Open the song view")
+                            .cursor_pointer()
+                            .tooltip(tip("Open the song view", "⇧V"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ShowSong), cx);
+                            }),
+                    )
                     .child(
                         div()
                             .id("playing")
@@ -120,7 +129,7 @@ impl Library {
                             .child(div().truncate().child(title))
                             .child(
                                 div()
-                                    .truncate()
+                                    .flex()
                                     .text_xs()
                                     .text_color(rgb(if failed {
                                         theme::ACCENT
@@ -130,16 +139,7 @@ impl Library {
                                     .child(detail),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .when(width >= TINY, |controls| controls.child(shuffle))
-                            .child(control(PREVIOUS, "Previous", "⇧N", true, Previous))
-                            .child(control(play_icon, play_label, "Space", true, TogglePause))
-                            .child(control(NEXT, "Next", "N", true, Next))
-                            .when(width >= TINY, |controls| controls.child(repeat)),
-                    )
+                    .child(div().flex_none().flex().children(buttons))
                     // The line above shows how far we are, too.
                     .when(width >= NARROW, |bar| {
                         bar.child(
@@ -197,19 +197,64 @@ fn repeat_label(playback: &Playback) -> &'static str {
     }
 }
 
-/// `on` is bright and off is grey. What it does and its key show on hover.
+/// The buttons that every view of the player has. `off` colors a setting that
+/// is not on.
+pub fn controls(
+    playback: &Playback,
+    size: Pixels,
+    settings: bool,
+    off: Rgba,
+) -> Vec<Stateful<Div>> {
+    let (play_icon, play_label) = match playback.advancing() || playback.plays_when_ready() {
+        true => (PAUSE, "Pause"),
+        false => (PLAY, "Play"),
+    };
+    let shuffle = playback.queue().shuffle();
+    let repeat = playback.queue().repeat();
+    let repeat_icon = match repeat {
+        Repeat::One => REPEAT_ONE,
+        _ => REPEAT,
+    };
+    let repeats = repeat != Repeat::Off;
+    let control = |icon, label, key, on: bool, action| {
+        let color = if on { rgb(theme::TEXT) } else { off };
+        control(size, icon, label, key, color, action)
+    };
+    let mut buttons = vec![
+        control(PREVIOUS, "Previous", "⇧N", true, Box::new(Previous)),
+        control(play_icon, play_label, "Space", true, Box::new(TogglePause)),
+        control(NEXT, "Next", "N", true, Box::new(Next)),
+    ];
+    if settings {
+        let label = shuffle_label(playback);
+        let shuffle = control(SHUFFLE, label, "⇧S", shuffle, Box::new(ToggleShuffle));
+        buttons.insert(0, shuffle);
+        let label = repeat_label(playback);
+        buttons.push(control(
+            repeat_icon,
+            label,
+            "⇧R",
+            repeats,
+            Box::new(ChangeRepeat),
+        ));
+    }
+    buttons
+}
+
+/// What it does and its key show on hover.
 fn control(
+    size: Pixels,
     icon: &'static [u8],
     label: &'static str,
     key: &'static str,
-    on: bool,
-    action: impl Action,
+    color: Rgba,
+    action: Box<dyn Action>,
 ) -> Stateful<Div> {
     div()
         .id(action.name())
         .role(Role::Button)
         .aria_label(label)
-        .size(px(28.0))
+        .size(size)
         .flex()
         .items_center()
         .justify_center()
@@ -217,11 +262,7 @@ fn control(
         .cursor_pointer()
         .hover(|control| control.bg(rgb(theme::SELECTED)))
         .active(|control| control.bg(rgb(theme::LINE)))
-        .child(svg().data(icon).size(px(14.0)).text_color(rgb(if on {
-            theme::TEXT
-        } else {
-            theme::MUTED
-        })))
+        .child(svg().data(icon).size(size * 0.5).text_color(color))
         .tooltip(tip(label, key))
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }

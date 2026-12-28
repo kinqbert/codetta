@@ -140,7 +140,7 @@ fn key_field() -> Stateful<Div> {
 }
 
 /// The one that most people want.
-fn main_button(id: &'static str, label: &str, key: &str, action: impl Action) -> Stateful<Div> {
+pub fn main_button(id: &'static str, label: &str, key: &str, action: impl Action) -> Stateful<Div> {
     let colors = (theme::ACCENT, theme::ACCENT_HOVER, theme::BACKGROUND);
     colored_button(id, label, key, colors, action)
 }

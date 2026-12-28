@@ -2,8 +2,8 @@
 
 use std::{collections::HashSet, time::Duration};
 
-use codetta_core::{Playlist, Row, Track, queue::Queue, store::Store};
-use codetta_spotify::{Change, LibraryEvent, Remote};
+use codetta_core::{Header, Playlist, Row, Track, queue::Queue, store::Store};
+use codetta_spotify::{Answer, Change, LibraryEvent, Remote};
 use gpui_kit::{base::input::InputState, *};
 
 use crate::{keys, library::Library};
@@ -38,12 +38,25 @@ impl Page {
             Page::Playlists => "Playlists".into(),
             Page::AddTo(track) => format!("Add \u{201c}{}\u{201d} to…", track.title),
             Page::Playlist(playlist) => playlist.name.clone(),
-            Page::Album { name, .. } => name.clone(),
+            Page::Album { .. } => "Album".into(),
             Page::Artist(_) => "Artist".into(),
             Page::Search(_) => "Search".into(),
             Page::Queue => "Queue".into(),
             Page::History => "History".into(),
         }
+    }
+
+    /// What we can say about it before Spotify answers.
+    fn header(&self) -> Option<Header> {
+        let title = match self {
+            Page::Album { name, .. } => name.clone(),
+            Page::Artist(_) => String::new(),
+            _ => return None,
+        };
+        Some(Header {
+            title,
+            ..Default::default()
+        })
     }
 
     /// What to do here, for keys that only matter on this page.
@@ -170,6 +183,8 @@ impl Library {
         self.local = Vec::new();
         self.remote = Vec::new();
         self.rows = Vec::new();
+        self.header = self.page.header();
+        self.more = false;
         self.asked_outdated = false;
         self.play_when_loaded = false;
         self.incomplete = false;
@@ -199,15 +214,21 @@ impl Library {
     pub fn answered(
         &mut self,
         remote: Remote,
-        rows: Result<Vec<Row>, String>,
+        answer: Result<Answer, String>,
         cx: &mut Context<Self>,
     ) {
         if self.loading.as_ref() != Some(&remote) {
             return;
         }
-        self.loading = None;
-        match rows {
-            Ok(rows) => self.remote = rows,
+        if !matches!(&answer, Ok(answer) if answer.partial) {
+            self.loading = None;
+        }
+        match answer {
+            Ok(answer) => {
+                self.header = answer.header.or(self.header.take());
+                self.remote = answer.rows;
+            }
+            // Whatever came before this stays.
             Err(reason) => self.show_notice(format!("Spotify didn't answer: {reason}"), cx),
         }
         self.combine(cx);
@@ -321,13 +342,16 @@ impl Library {
             None if self.loading.is_some() => self.selected.max(first),
             None => self.selected.min(rows.len().saturating_sub(1)).max(first),
         };
-        if self.rows.is_empty() {
+        // Also when the row to go back to only came with this answer.
+        if self.selected >= self.rows.len() && self.selected < rows.len() {
             self.scroll
                 .scroll_to_item(self.selected, ScrollStrategy::Center);
         }
         self.rows = rows;
         self.find_playing_cover(cx);
-        if self.play_when_loaded && !self.incomplete && self.loading.is_none() {
+        // The first part of an album or artist has all the songs.
+        let loaded = self.loading.is_none() || !self.remote.is_empty();
+        if self.play_when_loaded && !self.incomplete && loaded {
             self.play_when_loaded = false;
             self.play_page(cx);
         }
@@ -406,6 +430,7 @@ impl Library {
                 let (uri, name) = (album.uri, album.title);
                 self.open_page(Page::Album { uri, name }, cx);
             }
+            (Row::Artist(artist), _) => self.open_page(Page::Artist(artist.uri), cx),
             (Row::Track(_), Page::Queue) => {
                 if let Some(index) = self.queue_index(self.selected) {
                     self.playback
@@ -438,8 +463,12 @@ impl Library {
             .update(cx, |playback, cx| playback.play(tracks, index, cx));
     }
 
+    pub fn has_tracks(&self) -> bool {
+        self.rows.iter().any(|row| matches!(row, Row::Track(_)))
+    }
+
     /// Plays all of this page, from a random track if shuffled.
-    fn play_page(&mut self, cx: &mut Context<Self>) {
+    pub fn play_page(&mut self, cx: &mut Context<Self>) {
         let tracks = self.rows.iter().filter_map(|row| match row {
             Row::Track(track) => Some(track.clone()),
             _ => None,
@@ -458,6 +487,7 @@ impl Library {
                 uri: album.uri,
                 name: album.title,
             },
+            (Some(Row::Artist(artist)), _) => Page::Artist(artist.uri),
             (_, Page::Queue | Page::Search(_) | Page::Playlists | Page::History) => return,
             _ => return self.play_page(cx),
         };
@@ -696,8 +726,10 @@ impl Library {
 mod tests {
     use std::{env, fs, process};
 
-    use codetta_core::{Playlist, Row, Track, demo, store::Store, sync::ListedPlaylist};
-    use codetta_spotify::{Change, Remote};
+    use codetta_core::{
+        Artist, Header, Playlist, Row, Track, demo, store::Store, sync::ListedPlaylist,
+    };
+    use codetta_spotify::{Answer, Change, Remote};
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, base};
 
     use super::Page;
@@ -774,6 +806,13 @@ mod tests {
         (library, cx)
     }
 
+    fn answer_with(rows: Vec<Row>) -> Answer {
+        Answer {
+            rows,
+            ..Default::default()
+        }
+    }
+
     fn titles(library: &Entity<Library>, cx: &mut VisualTestContext) -> Vec<String> {
         cx.run_until_parked();
         library.read_with(cx, |library, _| {
@@ -781,6 +820,7 @@ mod tests {
                 Row::Track(track) => track.title.clone(),
                 Row::Playlist(playlist) => playlist.name.clone(),
                 Row::Album(album) => album.title.clone(),
+                Row::Artist(artist) => artist.name.clone(),
                 Row::Heading(name) => format!("# {name}"),
             };
             library.rows.iter().map(title).collect()
@@ -840,12 +880,16 @@ mod tests {
         library.update(cx, |library, cx| {
             let answer = |text: &str| Remote::Search(text.into());
             library.loading = Some(answer("ho"));
-            library.answered(answer("h"), Ok(vec![Row::Heading("late".into())]), cx);
+            library.answered(
+                answer("h"),
+                Ok(answer_with(vec![Row::Heading("late".into())])),
+                cx,
+            );
             let rows = vec![
                 Row::Track(song(2, "Hollow")),
                 Row::Track(song(9, "Horizon")),
             ];
-            library.answered(answer("ho"), Ok(rows), cx);
+            library.answered(answer("ho"), Ok(answer_with(rows)), cx);
         });
         let expected = ["# In your library", "Hollow", "# On Spotify", "Horizon"];
         assert_eq!(titles(&library, cx), expected);
@@ -875,7 +919,7 @@ mod tests {
             library.load(cx);
             let mut rows = vec![Row::Heading("Popular".into())];
             rows.extend((10..15).map(|index| Row::Track(song(index, "Song"))));
-            library.answered(remote, Ok(rows), cx);
+            library.answered(remote, Ok(answer_with(rows)), cx);
         };
         library.update(cx, answer);
         cx.simulate_keystrokes("j j j b");
@@ -886,6 +930,56 @@ mod tests {
         });
         cx.run_until_parked();
         library.read_with(cx, |library, _| assert_eq!(library.selected, 4));
+    }
+
+    #[gpui_kit::test]
+    fn plays_an_album_before_all_of_its_page_is_there(cx: &mut TestAppContext) {
+        let (library, cx) = open("album", cx);
+        cx.simulate_keystrokes("b");
+        cx.run_until_parked();
+        let title = |library: &Library| library.header.as_ref().unwrap().title.clone();
+        let name = song(1, "").album;
+        library.read_with(cx, |library, _| assert_eq!(title(library), name));
+
+        let remote = Remote::Album("spotify:album:1".into());
+        let songs = vec![Row::Track(song(10, "One")), Row::Track(song(11, "Two"))];
+        let more = Row::Artist(Artist {
+            uri: "spotify:artist:7".into(),
+            name: "Someone".into(),
+            cover: None,
+        });
+        library.update(cx, |library, cx| {
+            library.loading = Some(remote.clone());
+            library.play_when_loaded = true;
+            let first = Answer {
+                header: Some(Header {
+                    title: "Album".into(),
+                    ..Default::default()
+                }),
+                rows: songs.clone(),
+                partial: true,
+            };
+            library.answered(remote.clone(), Ok(first), cx);
+            assert!(library.loading.is_some());
+            let playing = library.playback.read(cx).queue().current();
+            assert_eq!(playing.unwrap().title, "One");
+
+            let rows = [songs, vec![Row::Heading("More".into()), more]].concat();
+            library.answered(remote, Ok(answer_with(rows)), cx);
+            assert!(library.loading.is_none());
+            assert_eq!(title(library), "Album");
+        });
+        assert_eq!(titles(&library, cx), ["One", "Two", "# More", "Someone"]);
+        // On to the artist.
+        cx.simulate_keystrokes("end enter");
+        library.read_with(cx, |library, _| {
+            assert_eq!(library.page, Page::Artist("spotify:artist:7".into()));
+        });
+        library.update(cx, |library, cx| {
+            library
+                .playback
+                .update(cx, |playback, cx| playback.toggle(cx));
+        });
     }
 
     #[gpui_kit::test]

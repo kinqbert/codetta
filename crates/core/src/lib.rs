@@ -48,12 +48,33 @@ pub struct Album {
     pub cover: Option<CoverId>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Artist {
+    pub uri: String,
+    pub name: String,
+    pub cover: Option<CoverId>,
+}
+
+/// What stands above the list on an album's or artist's page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Header {
+    pub title: String,
+    pub detail: String,
+    /// Large enough for the header.
+    pub cover: Option<CoverId>,
+    /// Who made the album. An artist's own page has nobody here.
+    pub artist: Option<Artist>,
+    /// A few paragraphs about an artist. Often empty.
+    pub about: String,
+}
+
 /// One line in a list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Row {
     Track(Track),
     Playlist(Playlist),
     Album(Album),
+    Artist(Artist),
     Heading(String),
 }
 
@@ -64,6 +85,7 @@ impl Row {
             Row::Track(track) => &track.uri,
             Row::Playlist(playlist) => &playlist.uri,
             Row::Album(album) => &album.uri,
+            Row::Artist(artist) => &artist.uri,
             Row::Heading(_) => "",
         }
     }
@@ -72,6 +94,7 @@ impl Row {
         match self {
             Row::Track(track) => track.cover,
             Row::Album(album) => album.cover,
+            Row::Artist(artist) => artist.cover,
             Row::Playlist(_) | Row::Heading(_) => None,
         }
     }
@@ -81,7 +104,7 @@ impl Row {
         match self {
             Row::Playlist(playlist) => !playlist.folder,
             Row::Heading(_) => false,
-            Row::Track(_) | Row::Album(_) => true,
+            Row::Track(_) | Row::Album(_) | Row::Artist(_) => true,
         }
     }
 }

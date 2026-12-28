@@ -13,7 +13,7 @@ use std::{
 
 use async_channel::{Receiver, Sender, unbounded};
 use codetta_core::{
-    Row, Track,
+    Header, Row, Track,
     store::Store,
     sync::{SyncError, sync_liked, sync_playlist, sync_playlists},
 };
@@ -41,8 +41,9 @@ pub enum LibraryEvent {
     UpToDate,
     /// The last login or sync failed. The database is still good.
     Failed(String),
-    /// The answer to [`LibraryService::open`].
-    Opened(Remote, Result<Vec<Row>, String>),
+    /// The answer to [`LibraryService::open`]. The first part of a page may
+    /// come before the whole of it.
+    Opened(Remote, Result<Answer, String>),
     /// What came of a change the user made.
     Notice(String),
     /// A track is gone from a playlist, and this would put it back.
@@ -55,6 +56,14 @@ pub enum Remote {
     Album(String),
     Artist(String),
     Search(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Answer {
+    pub header: Option<Header>,
+    pub rows: Vec<Row>,
+    /// Another answer follows, with this and more.
+    pub partial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,13 +234,23 @@ impl Worker {
                 }
             }
             Request::Open(remote) => {
-                let rows = self.connect().and_then(|spotify| match &remote {
-                    Remote::Album(uri) => spotify.album(uri),
-                    Remote::Artist(uri) => spotify.artist(uri),
+                let events = self.events.clone();
+                let first = |header: &Option<Header>, rows: &[Row]| {
+                    let answer = Answer {
+                        header: header.clone(),
+                        rows: rows.to_vec(),
+                        partial: true,
+                    };
+                    let event = LibraryEvent::Opened(remote.clone(), Ok(answer));
+                    events.try_send(event).ok();
+                };
+                let answer = self.connect().and_then(|spotify| match &remote {
+                    Remote::Album(uri) => spotify.album(uri, &first),
+                    Remote::Artist(uri) => spotify.artist(uri, &first),
                     Remote::Search(query) => spotify.search(query),
                 });
-                let rows = rows.map_err(|error| error.to_string());
-                self.emit(LibraryEvent::Opened(remote, rows));
+                let answer = answer.map_err(|error| error.to_string());
+                self.emit(LibraryEvent::Opened(remote, answer));
             }
             Request::Change(change) => {
                 let event = match self.change(change) {

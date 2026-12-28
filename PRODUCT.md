@@ -44,7 +44,7 @@ Codetta draws its interface natively, keeps the library in a local database, and
 
 ## Capabilities and Constraints
 
-- **Pages:** Liked Songs (home), playlists and folders, playlist, album, artist, search, queue, history.
+- **Pages:** Liked Songs (home), playlists and folders, playlist, album, artist, search, queue, history. The song that plays also has a view in its own window.
 - **Playback:** play, pause, seek, volume, next, previous, shuffle, repeat all or one.
 - **Library:** like and unlike, add to and remove from playlists.
 - **Keyboard:** every action must be reachable from it. Actions that are easy to trigger by accident go on Shift. The current keys are in [README.md](README.md).

@@ -8,7 +8,7 @@ use std::{
 };
 
 use codetta_core::{
-    Album, CoverId, Playlist, Row, Track,
+    Album, Artist, CoverId, Header, Playlist, Row, Track,
     sync::{LikedChanges, LikedItem, LikedPage, ListedPlaylist, Source},
 };
 use http::{HeaderMap, HeaderValue, Method, header};
@@ -26,7 +26,7 @@ use librespot_protocol::{
 use protobuf::{EnumOrUnknown, Message as _};
 use tokio::runtime::Runtime;
 
-use crate::{Error, keychain::Login};
+use crate::{Error, keychain::Login, service::Answer};
 
 /// Fixed: Spotify only accepts this address for librespot's client ID.
 pub const LOGIN_PORT: u16 = 8898;
@@ -47,7 +47,14 @@ const LIKED: &str = "collection";
 const LIST_PAGE: usize = 500;
 /// Albums on an artist page, of each kind.
 const MAX_ALBUMS: usize = 100;
+/// Albums and artists that are there to look further.
+const MAX_MORE: usize = 20;
+/// Sharp in a page's header on a 2x display.
+const HEADER_IMAGE: i32 = 240;
 const TRACK_PREFIX: &str = "spotify:track:";
+
+/// Hears about the first part of a page.
+type First<'a> = &'a dyn Fn(&Option<Header>, &[Row]);
 
 /// A logged-in connection. Dropping it closes everything.
 pub struct Private {
@@ -202,50 +209,106 @@ impl Private {
         parse(&answer)
     }
 
-    pub fn album(&mut self, uri: &str) -> Result<Vec<Row>, Error> {
+    /// Its songs by disc, then more albums by the same artist. `first` gets
+    /// what is needed to play, before we ask for the rest.
+    pub fn album(&mut self, uri: &str, first: First) -> Result<Answer, Error> {
         let uris = self.context(uri, usize::MAX)?;
-        self.rows(&uris)
+        let tracks = self.details(ExtensionKind::TRACK_V4, &uris)?;
+        let mut rows = album_rows(&uris, tracks);
+        let details = self.details(ExtensionKind::ALBUM_V4, &[uri.to_owned()])?;
+        let Some((_, details)) = details.into_iter().next() else {
+            return Ok(answer(None, rows));
+        };
+        let album: metadata::Album = parse(&details)?;
+        let header = Some(album_header(&album, &rows));
+        first(&header, &rows);
+
+        let artist = album.artist.first();
+        let artist = artist.and_then(|artist| to_uri("artist", artist.gid()));
+        if let Some(artist) = artist {
+            let details = self.details(ExtensionKind::ARTIST_V4, &[artist])?;
+            if let Some((_, details)) = details.into_iter().next() {
+                let artist: metadata::Artist = parse(&details)?;
+                let mut uris = album_uris(&artist.album_group);
+                uris.retain(|other| other != uri);
+                uris.truncate(MAX_MORE);
+                self.add_albums(&mut rows, &format!("More by {}", artist.name()), &uris)?;
+            }
+        }
+        Ok(answer(header, rows))
     }
 
-    pub fn search(&mut self, query: &str) -> Result<Vec<Row>, Error> {
+    pub fn search(&mut self, query: &str) -> Result<Answer, Error> {
         let uris = self.context(&format!("spotify:search:{}", encode(query)), 1)?;
-        self.rows(&uris)
+        Ok(answer(None, self.rows(&uris)?))
     }
 
-    /// Popular tracks, then albums, then singles.
-    pub fn artist(&mut self, uri: &str) -> Result<Vec<Row>, Error> {
+    /// Popular songs, albums, singles, and where to go from there. `first`
+    /// gets the songs, before we ask for the rest.
+    pub fn artist(&mut self, uri: &str, first: First) -> Result<Answer, Error> {
         let popular = self.context(uri, 1)?;
         let mut rows = self.rows(&popular)?;
         let details = self.details(ExtensionKind::ARTIST_V4, &[uri.to_owned()])?;
         let Some((_, details)) = details.into_iter().next() else {
-            return Ok(rows);
+            return Ok(answer(None, rows));
         };
         let artist: metadata::Artist = parse(&details)?;
-        rows.insert(0, Row::Heading(format!("{} · Popular", artist.name())));
-        for (name, groups) in [
-            ("Albums", &artist.album_group),
-            ("Singles and EPs", &artist.single_group),
-        ] {
-            // Each group is one album in several editions.
-            let uris: Vec<_> = groups
-                .iter()
-                .filter_map(|group| to_uri("album", group.album.first()?.gid()))
-                .take(MAX_ALBUMS)
-                .collect();
-            if uris.is_empty() {
-                continue;
-            }
-            let mut found: HashMap<_, _> = self
-                .details(ExtensionKind::ALBUM_V4, &uris)?
-                .into_iter()
-                .collect();
-            rows.push(Row::Heading(name.into()));
-            rows.extend(uris.into_iter().filter_map(|uri| {
-                let details = found.remove(&uri)?;
-                Some(Row::Album(read_album(uri, &details)?))
-            }));
+        if !rows.is_empty() {
+            rows.insert(0, Row::Heading("Popular".into()));
         }
-        Ok(rows)
+        let header = Some(artist_header(&artist));
+        first(&header, &rows);
+
+        for (name, groups, most) in [
+            ("Albums", &artist.album_group, MAX_ALBUMS),
+            ("Singles and EPs", &artist.single_group, MAX_ALBUMS),
+            ("Appears on", &artist.appears_on_group, MAX_MORE),
+        ] {
+            let mut uris = album_uris(groups);
+            uris.truncate(most);
+            self.add_albums(&mut rows, name, &uris)?;
+        }
+        let related = artist.related.iter();
+        let related = related.filter_map(|artist| to_uri("artist", artist.gid()));
+        let related: Vec<_> = related.take(MAX_MORE).collect();
+        self.add_rows(
+            &mut rows,
+            "Similar artists",
+            ExtensionKind::ARTIST_V4,
+            &related,
+            |uri, details| read_artist(uri, details).map(Row::Artist),
+        )?;
+        Ok(answer(header, rows))
+    }
+
+    fn add_albums(&self, rows: &mut Vec<Row>, name: &str, uris: &[String]) -> Result<(), Error> {
+        self.add_rows(rows, name, ExtensionKind::ALBUM_V4, uris, |uri, details| {
+            read_album(uri, details).map(Row::Album)
+        })
+    }
+
+    /// Adds a heading and what is under it, or nothing at all.
+    fn add_rows(
+        &self,
+        rows: &mut Vec<Row>,
+        name: &str,
+        kind: ExtensionKind,
+        uris: &[String],
+        read: impl Fn(String, &[u8]) -> Option<Row>,
+    ) -> Result<(), Error> {
+        if uris.is_empty() {
+            return Ok(());
+        }
+        let mut found: HashMap<_, _> = self.details(kind, uris)?.into_iter().collect();
+        let mut new = uris
+            .iter()
+            .filter_map(|uri| read(uri.clone(), &found.remove(uri)?))
+            .peekable();
+        if new.peek().is_some() {
+            rows.push(Row::Heading(name.into()));
+            rows.extend(new);
+        }
+        Ok(())
     }
 
     /// The tracks Spotify would play for a URI, from its first few pages.
@@ -490,6 +553,170 @@ fn read_album(uri: String, details: &[u8]) -> Option<Album> {
         },
         cover: read_cover(&album),
     })
+}
+
+fn read_artist(uri: String, details: &[u8]) -> Option<Artist> {
+    let artist = metadata::Artist::parse_from_bytes(details).ok()?;
+    Some(Artist {
+        uri,
+        name: artist.name().to_owned(),
+        cover: read_image(portraits(&artist), 64),
+    })
+}
+
+fn answer(header: Option<Header>, rows: Vec<Row>) -> Answer {
+    Answer {
+        header,
+        rows,
+        partial: false,
+    }
+}
+
+/// Each group is one album in several editions. The first is the usual one.
+fn album_uris(groups: &[metadata::AlbumGroup]) -> Vec<String> {
+    let albums = groups.iter().filter_map(|group| group.album.first());
+    albums
+        .filter_map(|album| to_uri("album", album.gid()))
+        .collect()
+}
+
+/// The tracks of an album in order, with headings if there are several discs.
+fn album_rows(uris: &[String], details: Vec<(String, Vec<u8>)>) -> Vec<Row> {
+    let mut found: HashMap<_, _> = details.into_iter().collect();
+    let mut tracks = Vec::new();
+    for uri in uris {
+        if let Some(details) = found.remove(uri)
+            && let Some(track) = read_track(uri.clone(), &details)
+        {
+            let details = metadata::Track::parse_from_bytes(&details);
+            tracks.push((details.map_or(1, |track| track.disc_number()), track));
+        }
+    }
+    let several = tracks.iter().any(|(disc, _)| *disc > 1);
+    let mut rows = Vec::new();
+    let mut last = None;
+    for (disc, track) in tracks {
+        if several && last != Some(disc) {
+            rows.push(Row::Heading(format!("Disc {disc}")));
+            last = Some(disc);
+        }
+        rows.push(Row::Track(track));
+    }
+    rows
+}
+
+fn album_header(album: &metadata::Album, rows: &[Row]) -> Header {
+    let lengths = rows.iter().filter_map(|row| match row {
+        Row::Track(track) => Some(u64::from(track.duration_ms)),
+        _ => None,
+    });
+    let lengths: Vec<_> = lengths.collect();
+    let mut detail = Vec::new();
+    if album.date.year() > 0 {
+        detail.push(album.date.year().to_string());
+    }
+    if !lengths.is_empty() {
+        detail.push(match lengths.len() {
+            1 => "1 song".into(),
+            count => format!("{count} songs"),
+        });
+        detail.push(match lengths.iter().sum::<u64>().div_ceil(60_000) {
+            minutes @ 0..60 => format!("{minutes} min"),
+            minutes => format!("{} h {} min", minutes / 60, minutes % 60),
+        });
+    }
+    Header {
+        title: album.name().to_owned(),
+        detail: detail.join(" · "),
+        cover: read_image(
+            album.cover_group.image.iter().chain(&album.cover),
+            HEADER_IMAGE,
+        ),
+        artist: album.artist.first().and_then(|artist| {
+            Some(Artist {
+                uri: to_uri("artist", artist.gid())?,
+                name: artist.name().to_owned(),
+                cover: None,
+            })
+        }),
+        about: String::new(),
+    }
+}
+
+fn artist_header(artist: &metadata::Artist) -> Header {
+    let count = |groups: &[metadata::AlbumGroup], one: &str, many: &str| match groups.len() {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        count => Some(format!("{count} {many}")),
+    };
+    let counts = [
+        count(&artist.album_group, "album", "albums"),
+        count(&artist.single_group, "single or EP", "singles and EPs"),
+    ];
+    let about = artist.biography.first().map_or("", |about| about.text());
+    Header {
+        title: artist.name().to_owned(),
+        detail: counts.into_iter().flatten().collect::<Vec<_>>().join(" · "),
+        cover: read_image(portraits(artist), HEADER_IMAGE),
+        artist: None,
+        about: plain_text(about),
+    }
+}
+
+/// Biographies come with links and a few other tags.
+fn plain_text(html: &str) -> String {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        let Some(end) = rest[start..].find('>') else {
+            break;
+        };
+        let tag = &rest[start + 1..start + end];
+        text.push_str(&rest[..start]);
+        if tag.starts_with("br") || tag == "/p" {
+            text.push('\n');
+        }
+        rest = &rest[start + end + 1..];
+    }
+    text.push_str(rest);
+    for (code, character) in [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#34;", "\""),
+        ("&#39;", "'"),
+        ("&#x27;", "'"),
+        ("&nbsp;", " "),
+        // Last, so it can't make a new one of the above.
+        ("&amp;", "&"),
+    ] {
+        text = text.replace(code, character);
+    }
+    text.trim().to_owned()
+}
+
+fn portraits(artist: &metadata::Artist) -> impl Iterator<Item = &metadata::Image> {
+    artist.portrait_group.image.iter().chain(&artist.portrait)
+}
+
+/// The smallest image of at least this many pixels, or else the largest.
+fn read_image<'a>(
+    images: impl Iterator<Item = &'a metadata::Image>,
+    pixels: i32,
+) -> Option<CoverId> {
+    use metadata::image::Size;
+    let width = |image: &metadata::Image| match (image.width(), image.size()) {
+        (width @ 1.., _) => width,
+        (_, Size::SMALL) => 64,
+        (_, Size::DEFAULT) => 300,
+        (_, Size::LARGE) => 640,
+        (_, Size::XLARGE) => 1280,
+    };
+    let best = images.min_by_key(|image| match width(image) {
+        enough if enough >= pixels => (0, enough),
+        small => (1, -small),
+    });
+    best?.file_id().try_into().ok().map(CoverId::Spotify)
 }
 
 /// The 64 pixel cover: exactly a row's size on a 2x display.
@@ -766,6 +993,66 @@ mod tests {
             read_track("spotify:track:y".into(), &[]).unwrap().cover,
             None
         );
+    }
+
+    #[test]
+    fn reads_an_album_by_disc() {
+        let track = |disc| {
+            let track = metadata::Track {
+                duration: Some(30 * 60_000),
+                disc_number: Some(disc),
+                ..Default::default()
+            };
+            track.write_to_bytes().unwrap()
+        };
+        let uris = ["a", "b", "c"].map(String::from);
+        // Answers come in any order.
+        let details = |discs: [i32; 3]| {
+            let details = uris.iter().cloned().zip(discs.map(track));
+            details.rev().collect::<Vec<_>>()
+        };
+        let read = |rows: &[Row]| {
+            let read = |row: &Row| match row {
+                Row::Heading(name) => name.clone(),
+                row => row.uri().to_owned(),
+            };
+            rows.iter().map(read).collect::<Vec<_>>()
+        };
+        let one = album_rows(&uris, details([1, 1, 1]));
+        assert_eq!(read(&one), ["a", "b", "c"]);
+        let two = album_rows(&uris, details([1, 1, 2]));
+        assert_eq!(read(&two), ["Disc 1", "a", "b", "Disc 2", "c"]);
+
+        let mut album = metadata::Album::new();
+        album.date.mut_or_insert_default().set_year(2019);
+        assert_eq!(
+            album_header(&album, &two).detail,
+            "2019 · 3 songs · 1 h 30 min"
+        );
+        assert_eq!(album_header(&metadata::Album::new(), &[]).detail, "");
+    }
+
+    #[test]
+    fn picks_an_image_large_enough() {
+        let image = |byte, width| metadata::Image {
+            file_id: Some(vec![byte; 20]),
+            width: Some(width),
+            ..Default::default()
+        };
+        let images = [image(1, 160), image(2, 640), image(3, 320)];
+        let pick = |pixels| read_image(images.iter(), pixels);
+        assert_eq!(pick(64), Some(CoverId::Spotify([1; 20])));
+        assert_eq!(pick(240), Some(CoverId::Spotify([3; 20])));
+        assert_eq!(pick(2000), Some(CoverId::Spotify([2; 20])));
+        assert_eq!(read_image([].iter(), 64), None);
+    }
+
+    #[test]
+    fn reads_a_biography_as_plain_text() {
+        let html = "<p>Born in <a href=\"spotify:genre:x\">Kyiv</a> &amp; raised.</p><p>5 &lt; 6";
+        assert_eq!(plain_text(html), "Born in Kyiv & raised.\n5 < 6");
+        assert_eq!(plain_text("a < b"), "a < b");
+        assert_eq!(plain_text("&amp;lt;"), "&lt;");
     }
 
     #[test]

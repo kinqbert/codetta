@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use codetta_core::{CoverId, Row, clock};
+use codetta_core::{CoverId, Header, Row, Track, clock};
 use codetta_player::soloist;
 use codetta_spotify::{Change, CoverLoader, LibraryEvent, LibraryService, Remote};
 use gpui_kit::{
@@ -26,9 +26,10 @@ use crate::{
     pages::Page,
     panels::button,
     paths,
+    picture::Picture,
     playback::{Playback, Stage, library_file},
     player_bar::Setting,
-    theme,
+    song, theme,
 };
 
 const ROW: f32 = 44.0;
@@ -40,8 +41,8 @@ const MARGIN: usize = 12;
 pub const NARROW: Pixels = px(460.0);
 /// From here on, albums get a column of their own.
 const WIDE: Pixels = px(760.0);
-const SEEK_STEP: i64 = 10_000;
-const VOLUME_STEP: i8 = 5;
+pub const SEEK_STEP: i64 = 10_000;
+pub const VOLUME_STEP: i8 = 5;
 
 actions!(
     library,
@@ -91,7 +92,10 @@ actions!(
         ChangeRepeat,
         ShowHistory,
         ToggleKeys,
-        FindPlaying
+        FindPlaying,
+        ShowSong,
+        PlayPage,
+        ToggleAbout
     ]
 );
 
@@ -147,6 +151,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-r", ChangeRepeat, context),
         KeyBinding::new("y", ShowHistory, context),
         KeyBinding::new("c", FindPlaying, context),
+        KeyBinding::new("shift-v", ShowSong, context),
+        KeyBinding::new("m", ToggleAbout, context),
         KeyBinding::new("?", ToggleKeys, context),
         KeyBinding::new("?", ToggleKeys, Some("Keys")),
         KeyBinding::new("escape", ToggleKeys, Some("Keys")),
@@ -172,6 +178,11 @@ pub struct Library {
     /// What `rows` is made of: the database's part and Spotify's part.
     pub local: Vec<Row>,
     pub remote: Vec<Row>,
+    /// What stands above the rows, on pages about one thing.
+    pub header: Option<Header>,
+    pub picture: Entity<Picture>,
+    /// All of the biography is on screen, not just the start.
+    pub more: bool,
     /// What we are waiting for Spotify to tell us.
     pub loading: Option<Remote>,
     pub liked: HashSet<String>,
@@ -246,6 +257,9 @@ impl Library {
         )
         .detach();
 
+        let picture = cx.new(|_| Picture::new(false));
+        cx.observe(&picture, |_, _, cx| cx.notify()).detach();
+
         let mut account = LibraryEvent::UpToDate;
         let (mut service, mut loader) = (None, None);
         if !options.demo {
@@ -278,6 +292,9 @@ impl Library {
             },
             local: Vec::new(),
             remote: Vec::new(),
+            header: None,
+            picture,
+            more: false,
             loading: None,
             liked: HashSet::new(),
             search,
@@ -311,7 +328,7 @@ impl Library {
     fn receive(&mut self, event: LibraryEvent, cx: &mut Context<Self>) {
         match event {
             LibraryEvent::Changed => return self.load(cx),
-            LibraryEvent::Opened(remote, rows) => return self.answered(remote, rows, cx),
+            LibraryEvent::Opened(remote, answer) => return self.answered(remote, answer, cx),
             LibraryEvent::Notice(notice) => return self.show_notice(notice, cx),
             LibraryEvent::Removed(undo) => {
                 self.undo.push(undo);
@@ -545,21 +562,41 @@ impl Library {
                     library.activate(window, cx);
                 }
             }));
+        // An album's page has the cover and the name at the top.
+        let on_album = matches!(self.page, Page::Album { .. });
         match row {
             Row::Track(track) => line
-                .child(cover_box(cover))
+                .child(match on_album {
+                    true => div()
+                        .flex_none()
+                        .w(px(COVER))
+                        .text_right()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(self.number(index).to_string()),
+                    false => cover_box(cover),
+                })
                 .child(two_lines(
                     track.title.clone(),
-                    match wide || track.album.is_empty() {
-                        true => track.artist.clone(),
-                        false => format!("{} · {}", track.artist, track.album),
-                    },
+                    div().flex().child(self.artist_link(track, index, cx)).when(
+                        !wide && !on_album && !track.album.is_empty(),
+                        |detail| {
+                            detail
+                                .child(div().flex_none().child("\u{a0}·\u{a0}"))
+                                .child(self.album_link(track, index, cx))
+                        },
+                    ),
                     playing,
                     muted,
                 ))
-                .when(wide, |line| {
-                    let album = div().flex_1().min_w_0().truncate();
-                    line.child(album.text_xs().text_color(muted).child(track.album.clone()))
+                .when(wide && !on_album, |line| {
+                    let album = div().flex_1().min_w_0().flex();
+                    line.child(
+                        album
+                            .text_xs()
+                            .text_color(muted)
+                            .child(self.album_link(track, index, cx)),
+                    )
                 })
                 .when(added, |line| {
                     let tag = div().text_xs().text_color(muted);
@@ -579,14 +616,60 @@ impl Library {
                 ),
             Row::Album(album) => line.child(cover_box(cover)).child(two_lines(
                 album.title.clone(),
-                album.detail.clone(),
+                div().truncate().child(album.detail.clone()),
                 false,
                 muted,
             )),
+            Row::Artist(artist) => line.child(round_cover(cover)).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(artist.name.clone()),
+            ),
             Row::Playlist(playlist) => line
                 .pl(indent(playlist.depth))
                 .child(div().truncate().child(playlist.name.clone())),
             Row::Heading(_) => line,
+        }
+    }
+
+    /// The place of a track on its disc: discs have headings between them.
+    fn number(&self, row: usize) -> usize {
+        let above = self.rows[..row].iter().rev();
+        1 + above.take_while(|row| matches!(row, Row::Track(_))).count()
+    }
+
+    fn artist_link(&self, track: &Track, row: usize, cx: &mut Context<Self>) -> AnyElement {
+        let page = (!track.artist_uri.is_empty()).then(|| Page::Artist(track.artist_uri.clone()));
+        self.link_or_text("artist", &track.artist, page, row, cx)
+    }
+
+    fn album_link(&self, track: &Track, row: usize, cx: &mut Context<Self>) -> AnyElement {
+        let page = (!track.album_uri.is_empty()).then(|| Page::Album {
+            uri: track.album_uri.clone(),
+            name: track.album.clone(),
+        });
+        self.link_or_text("album", &track.album, page, row, cx)
+    }
+
+    fn link_or_text(
+        &self,
+        id: &'static str,
+        text: &str,
+        page: Option<Page>,
+        row: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match page.filter(|page| *page != self.page) {
+            Some(page) => self
+                .link(id, text.to_owned(), page, Some(row), cx)
+                .into_any_element(),
+            None => div()
+                .min_w_0()
+                .truncate()
+                .child(text.to_owned())
+                .into_any_element(),
         }
     }
 
@@ -674,9 +757,10 @@ impl Library {
                         .text_color(rgb(theme::TEXT))
                         .child(name),
                 )
-                .when(!self.showing_keys && count > 0, |left| {
-                    left.child(div().flex_none().child(count.to_string()))
-                })
+                .when(
+                    !self.showing_keys && self.header.is_none() && count > 0,
+                    |left| left.child(div().flex_none().child(count.to_string())),
+                )
                 .child(div().flex_none().child(state)),
         };
         div()
@@ -726,7 +810,7 @@ fn indent(depth: u8) -> Pixels {
     px(12.0 + 16.0 * depth as f32)
 }
 
-fn two_lines(title: String, detail: String, accent: bool, muted: Rgba) -> Div {
+fn two_lines(title: String, detail: Div, accent: bool, muted: Rgba) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -736,7 +820,7 @@ fn two_lines(title: String, detail: String, accent: bool, muted: Rgba) -> Div {
                 .when(accent, |title| title.text_color(rgb(theme::ACCENT)))
                 .child(title),
         )
-        .child(div().truncate().text_xs().text_color(muted).child(detail))
+        .child(detail.text_xs().text_color(muted))
 }
 
 pub fn cover_box(image: Option<Arc<RenderImage>>) -> Div {
@@ -747,8 +831,23 @@ pub fn cover_box(image: Option<Arc<RenderImage>>) -> Div {
         .children(image.map(|image| img(image).size_full()))
 }
 
+/// People are round, records are square.
+fn round_cover(image: Option<Arc<RenderImage>>) -> Div {
+    div()
+        .flex_none()
+        .size(px(COVER))
+        .rounded_full()
+        .bg(rgb(theme::LINE))
+        .children(image.map(|image| img(image).size_full().rounded_full()))
+}
+
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cover = self.header.as_ref().and_then(|header| header.cover);
+        let loader = self.playback.read(cx).cover_loader.clone();
+        self.picture.update(cx, |picture, cx| {
+            picture.show(cover, loader, window, cx);
+        });
         let width = window.viewport_size().width;
         div()
             .size_full()
@@ -856,6 +955,14 @@ impl Render for Library {
                 this.open_page(Page::History, cx);
             }))
             .on_action(cx.listener(|this, _: &FindPlaying, _, cx| this.find_playing(cx)))
+            .on_action(cx.listener(|this, _: &ShowSong, window, cx| {
+                song::open(this.playback.clone(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PlayPage, _, cx| this.play_page(cx)))
+            .on_action(cx.listener(|this, _: &ToggleAbout, _, cx| {
+                this.more = !this.more;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleKeys, window, cx| {
                 this.toggle_keys(window, cx);
             }))
@@ -870,6 +977,9 @@ impl Render for Library {
             })
             .when(matches!(self.page, Page::Search(_)), |page| {
                 page.child(self.search_bar())
+            })
+            .when(!self.showing_keys, |page| {
+                page.children(self.header(window, cx))
             })
             .children(
                 self.page

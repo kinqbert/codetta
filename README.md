@@ -39,6 +39,7 @@ Linux. Quit Codetta and run it again to update.
 | `h`, `p`                                 | Liked Songs, playlists                           |
 | `/`, Cmd+F or Ctrl+F                     | Search. Down or Enter moves to the results       |
 | `b`, `i`                                 | Go to the song's album, artist                   |
+| `m`                                      | Read all about the artist                        |
 | Shift+F                                  | Like or unlike                                   |
 | `a`                                      | Add to a playlist                                |
 | `n`, Shift+N                             | Next, previous                                   |
@@ -52,8 +53,15 @@ Linux. Quit Codetta and run it again to update.
 | `?`                                      | Show the keys in the app                         |
 | `y`                                      | History                                          |
 | `c`                                      | Find the song that plays on this page            |
+| Shift+V                                  | The song view, in its own window                 |
 | Space, left/right, `-` `=`               | Pause, seek, volume                              |
 | Cmd+R or Ctrl+R, Cmd+Q or Ctrl+Q         | Sync, quit                                       |
+
+Click an artist or album name to open its page.
+
+The song view shows what plays with a large cover, for a second screen: it opens there if
+you have one. Click the cover in the player bar, or press Shift+V. In that window the
+player's keys work, F11 or Ctrl+Cmd+F fills the screen, and Esc closes it.
 
 Media keys and the system's own player controls work too, once a song has played.
 

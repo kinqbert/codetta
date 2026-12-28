@@ -78,11 +78,19 @@ pub fn cover_url(id: [u8; 20]) -> String {
 /// The same cover at 300 pixels instead of 64. Album covers have their size in
 /// the first half of the ID. Spotify doesn't promise that, so be ready for the
 /// result not to exist.
-pub fn larger_cover(mut id: [u8; 20]) -> [u8; 20] {
+pub fn larger_cover(id: [u8; 20]) -> [u8; 20] {
+    resized(id, [0x1e, 0x02])
+}
+
+/// The same at 640 pixels.
+pub fn largest_cover(id: [u8; 20]) -> [u8; 20] {
+    resized(id, [0xb2, 0x73])
+}
+
+fn resized(mut id: [u8; 20], size: [u8; 2]) -> [u8; 20] {
     const SMALL: [u8; 8] = [0xab, 0x67, 0x61, 0x6d, 0x00, 0x00, 0x48, 0x51];
-    const MEDIUM: [u8; 8] = [0xab, 0x67, 0x61, 0x6d, 0x00, 0x00, 0x1e, 0x02];
     if id[..8] == SMALL {
-        id[..8].copy_from_slice(&MEDIUM);
+        id[6..8].copy_from_slice(&size);
     }
     id
 }

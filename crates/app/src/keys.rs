@@ -37,6 +37,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 5] = [
             ("⌘Z", "Put it back"),
             ("⇧J   ⇧K", "Move it in the queue"),
             ("B   I", "Go to its album, artist"),
+            ("M", "All about the artist"),
         ],
     ),
     (
@@ -48,6 +49,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 5] = [
             ("Y", "History"),
             ("/", "Search"),
             ("C", "Find the song that plays"),
+            ("⇧V", "The song view, in its own window"),
             ("Esc", "Back"),
         ],
     ),
