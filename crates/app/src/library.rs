@@ -26,7 +26,7 @@ use crate::{
     pages::Page,
     panels::button,
     paths,
-    playback::{Playback, Stage},
+    playback::{Playback, Stage, library_file},
     theme,
 };
 
@@ -79,7 +79,10 @@ actions!(
         AddToQueue,
         PlayNext,
         MoveUp,
-        MoveDown
+        MoveDown,
+        ToggleShuffle,
+        ChangeRepeat,
+        ShowHistory
     ]
 );
 
@@ -127,6 +130,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("q", ShowQueue, context),
         KeyBinding::new("e", AddToQueue, context),
         KeyBinding::new("shift-e", PlayNext, context),
+        // With Shift, because they are easy to press by accident.
+        KeyBinding::new("shift-s", ToggleShuffle, context),
+        KeyBinding::new("shift-r", ChangeRepeat, context),
+        KeyBinding::new("y", ShowHistory, context),
         KeyBinding::new("shift-up", MoveUp, context),
         KeyBinding::new("shift-k", MoveUp, context),
         KeyBinding::new("shift-down", MoveDown, context),
@@ -254,7 +261,7 @@ impl Library {
             play_when_loaded: false,
             incomplete: false,
             queue_version: 0,
-            database: database().filter(|_| !options.demo),
+            database: library_file().filter(|_| !options.demo),
             playing_cover: (None, None),
             service,
             account,
@@ -508,6 +515,7 @@ impl Library {
             .child(button("liked", "Liked", "H", ShowLiked))
             .child(button("playlists", "Playlists", "P", ShowPlaylists))
             .child(button("queue", "Queue", "Q", ShowQueue))
+            .child(button("history", "History", "Y", ShowHistory))
             .child(button("search", "Search", "/", Search))
     }
 
@@ -562,12 +570,8 @@ impl Library {
     }
 }
 
-fn database() -> Option<PathBuf> {
-    Some(paths::data_dir()?.join("library.db"))
-}
-
 fn start_service() -> Result<LibraryService, String> {
-    let database = database().ok_or("There is no home folder")?;
+    let database = library_file().ok_or("There is no home folder")?;
     if let Some(folder) = database.parent() {
         fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     }
@@ -691,6 +695,16 @@ impl Render for Library {
             .on_action(cx.listener(|this, _: &Remove, _, cx| this.remove(cx)))
             .on_action(self.control(cx, |playback, _: &Next, cx| playback.next(cx)))
             .on_action(self.control(cx, |playback, _: &Previous, cx| playback.previous(cx)))
+            .on_action(self.control(cx, |playback, _: &ToggleShuffle, cx| {
+                playback.toggle_shuffle(cx);
+            }))
+            .on_action(self.control(cx, |playback, _: &ChangeRepeat, cx| {
+                playback.change_repeat(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
+                window.focus(&this.focus, cx);
+                this.open_page(Page::History, cx);
+            }))
             .on_action(cx.listener(|this, _: &ShowQueue, window, cx| this.show_queue(window, cx)))
             .on_action(cx.listener(|this, _: &AddToQueue, _, cx| this.enqueue(false, cx)))
             .on_action(cx.listener(|this, _: &PlayNext, _, cx| this.enqueue(true, cx)))

@@ -85,7 +85,7 @@ impl Player for FakePlayer {
             PlayerCommand::Seek(ms) => state.position = Position::now(ms, state.position.speed),
             PlayerCommand::SetVolume(volume) => state.volume = volume,
             PlayerCommand::Enqueue(uri) => state.queue.push_back(uri),
-            PlayerCommand::Next | PlayerCommand::Refresh => {}
+            PlayerCommand::Next | PlayerCommand::SetRepeat(_) | PlayerCommand::Refresh => {}
         }
         self.emit(PlayerEvent::Track(state.track.clone()));
         self.emit(PlayerEvent::Status(state.status));

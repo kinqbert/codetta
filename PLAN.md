@@ -213,6 +213,22 @@ Each milestone ends with something that runs. Do not start the next until its "d
 
 **Done when:** all budgets are met with real data.
 
+The palette, keybindings and themes are on hold: M6 comes first.
+
+### M6: A better player
+
+- [x] Shuffle and repeat
+- [x] Restore the queue and position from the last run
+- [x] Local listening history
+- [ ] Confirm the three above with the real Soloist
+- [ ] Filter and sort the current list
+- [ ] Song radio, also for when the queue runs out
+- [ ] Saved albums, followed artists and their new releases
+- [ ] Smart playlists from the history
+- [ ] Several queues
+
+**Done when:** the first four hold up in daily use. The rest is a list to pick from.
+
 ## Testing
 
 - `core`: unit tests for sync, queue and LRU, using in-memory SQLite

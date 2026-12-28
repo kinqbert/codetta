@@ -14,6 +14,7 @@ use rusqlite::{
 
 use crate::{
     CoverId, Playlist, Track,
+    queue::{Repeat, Session},
     sync::{LikedItem, ListedPlaylist},
 };
 
@@ -87,11 +88,36 @@ const MIGRATIONS: &[&str] = &["
     CREATE INDEX playlist_track_by_uri ON playlist_track (uri);
     -- Which revision of a playlist its tracks above are from.
     CREATE TABLE playlist_synced (uri TEXT PRIMARY KEY, revision BLOB NOT NULL) WITHOUT ROWID;
+", "
+    -- One row for each time a track played. `at` is when it began, in Unix time.
+    CREATE TABLE play (
+        id INTEGER PRIMARY KEY,
+        at INTEGER NOT NULL,
+        uri TEXT NOT NULL,
+        listened_ms INTEGER NOT NULL
+    );
+    CREATE INDEX play_by_time ON play (at);
+    CREATE INDEX play_by_track ON play (uri, at);
+
+    -- The queue as we left it. The first table has one row, or none.
+    CREATE TABLE session (
+        id INTEGER PRIMARY KEY CHECK (id = 0),
+        current INTEGER,
+        position_ms INTEGER NOT NULL,
+        shuffle INTEGER NOT NULL,
+        repeat INTEGER NOT NULL
+    );
+    CREATE TABLE session_track (
+        position INTEGER PRIMARY KEY,
+        uri TEXT NOT NULL,
+        place INTEGER
+    );
 "];
 
 const LIKED_TOKEN: &str = "liked_sync_token";
 /// Enough to scroll through, few enough to be instant.
 const SEARCH_LIMIT: usize = 200;
+const HISTORY_LIMIT: usize = 500;
 const TRACK: &str = "track.uri, track.title, track.artist, track.album, track.duration_ms,
     track.cover, track.album_uri, track.artist_uri";
 const ACCOUNT: &str = "account";
@@ -345,6 +371,109 @@ impl Store {
         change.commit()
     }
 
+    /// Notes that a track played. `at` is when it began.
+    pub fn add_play(&mut self, track: &Track, at: i64, listened_ms: u64) -> Result<()> {
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_unknown(&change, [track])?;
+        change.execute(
+            "INSERT INTO play (at, uri, listened_ms) VALUES (?1, ?2, ?3)",
+            params![at, track.uri, listened_ms as i64],
+        )?;
+        change.commit()
+    }
+
+    /// The last tracks that really played, newest first, with the local date.
+    /// Half a minute counts, or half of a shorter track.
+    pub fn recent_plays(&self) -> Result<Vec<(String, Track)>> {
+        self.db
+            .prepare(&format!(
+                "SELECT {TRACK}, CASE date(at, 'unixepoch', 'localtime')
+                     WHEN date('now', 'localtime') THEN 'Today'
+                     WHEN date('now', 'localtime', '-1 day') THEN 'Yesterday'
+                     ELSE date(at, 'unixepoch', 'localtime') END
+                 FROM play JOIN track USING (uri)
+                 WHERE listened_ms >= min(30000, track.duration_ms / 2)
+                 ORDER BY at DESC, play.id DESC LIMIT {HISTORY_LIMIT}"
+            ))?
+            .query_map([], |row| Ok((row.get(8)?, read_track(row)?)))?
+            .collect()
+    }
+
+    /// Every track heard so far, skipped ones too.
+    pub fn play_count(&self) -> Result<u64> {
+        self.db
+            .query_row("SELECT count(*) FROM play", [], |row| row.get::<_, i64>(0))
+            .map(|count| count as u64)
+    }
+
+    pub fn save_session(&mut self, session: &Session) -> Result<()> {
+        let change = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_unknown(&change, session.tracks.iter().map(|(track, _)| track))?;
+        change.execute("DELETE FROM session_track", [])?;
+        {
+            let mut insert = change
+                .prepare("INSERT INTO session_track (position, uri, place) VALUES (?1, ?2, ?3)")?;
+            for (position, (track, place)) in session.tracks.iter().enumerate() {
+                let place = place.map(|place| place as i64);
+                insert.execute(params![position as i64, track.uri, place])?;
+            }
+        }
+        change.execute(
+            "INSERT OR REPLACE INTO session (id, current, position_ms, shuffle, repeat)
+             VALUES (0, ?1, ?2, ?3, ?4)",
+            params![
+                session.current.map(|current| current as i64),
+                session.position_ms as i64,
+                session.shuffle,
+                session.repeat as i64
+            ],
+        )?;
+        change.commit()
+    }
+
+    pub fn session(&self) -> Result<Option<Session>> {
+        let session = self
+            .db
+            .query_row(
+                "SELECT current, position_ms, shuffle, repeat FROM session",
+                [],
+                |row| {
+                    Ok(Session {
+                        tracks: Vec::new(),
+                        current: row
+                            .get::<_, Option<i64>>(0)?
+                            .map(|current| current as usize),
+                        position_ms: row.get::<_, i64>(1)? as u64,
+                        shuffle: row.get(2)?,
+                        repeat: match row.get::<_, i64>(3)? {
+                            1 => Repeat::All,
+                            2 => Repeat::One,
+                            _ => Repeat::Off,
+                        },
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut session) = session else {
+            return Ok(None);
+        };
+        session.tracks = self
+            .db
+            .prepare(&format!(
+                "SELECT {TRACK}, place FROM session_track JOIN track USING (uri) ORDER BY position"
+            ))?
+            .query_map([], |row| {
+                let place: Option<i64> = row.get(8)?;
+                Ok((read_track(row)?, place.map(|place| place as usize)))
+            })?
+            .collect::<Result<_>>()?;
+        Ok(Some(session))
+    }
+
     /// Notes whose library this is, and empties it if it was someone else's.
     pub fn set_account(&mut self, account: &str) -> Result<()> {
         if self.meta(ACCOUNT)?.as_deref() == Some(account) {
@@ -409,6 +538,25 @@ fn write_tracks(change: &Transaction, tracks: &[Track]) -> Result<()> {
             track.album_uri,
             track.artist_uri
         ])?;
+    }
+    Ok(())
+}
+
+/// Saves tracks we have never seen, without touching what we know of the others.
+/// Those we didn't start ourselves come without an album, so they are incomplete.
+fn write_unknown<'a>(
+    change: &Transaction,
+    tracks: impl IntoIterator<Item = &'a Track>,
+) -> Result<()> {
+    let mut known = change.prepare("SELECT 1 FROM track WHERE uri = ?1")?;
+    for track in tracks {
+        if known.exists([&track.uri])? {
+            continue;
+        }
+        write_tracks(change, std::slice::from_ref(track))?;
+        if track.album_uri.is_empty() {
+            change.execute("UPDATE track SET complete = 0 WHERE uri = ?1", [&track.uri])?;
+        }
     }
     Ok(())
 }
@@ -536,5 +684,46 @@ mod tests {
         store.save_tracks(&[track]).unwrap();
         assert!(store.search("before").unwrap().is_empty());
         assert_eq!(store.search("after").unwrap().len(), 1);
+    }
+    #[test]
+    fn remembers_plays_and_the_session() {
+        let mut store = Store::in_memory().unwrap();
+        let song = |index| Track {
+            cover: None,
+            album_uri: "album".into(),
+            ..crate::demo::track(index)
+        };
+        store.save_tracks(&[song(1)]).unwrap();
+        let renamed = Track {
+            title: "Less is known".into(),
+            ..song(1)
+        };
+        let now: i64 = store
+            .db
+            .query_row("SELECT unixepoch('now')", [], |row| row.get(0))
+            .unwrap();
+        store.add_play(&song(2), 1_000_000, 200_000).unwrap();
+        store.add_play(&song(3), now, 6_000).unwrap();
+        store.add_play(&renamed, now, 40_000).unwrap();
+        // The skipped one is saved, but isn't shown.
+        let plays = store.recent_plays().unwrap();
+        assert_eq!(plays.len(), 2);
+        assert_eq!(plays[0], ("Today".into(), song(1)));
+        assert!(plays[1].0.starts_with("1970-01-1"));
+
+        assert_eq!(store.session().unwrap(), None);
+        let mut session = Session {
+            tracks: vec![(song(4), None), (song(1), Some(7)), (song(1), Some(8))],
+            current: Some(1),
+            position_ms: 5_000,
+            shuffle: true,
+            repeat: Repeat::One,
+        };
+        store.save_session(&session).unwrap();
+        assert_eq!(store.session().unwrap().as_ref(), Some(&session));
+        session.tracks.pop();
+        session.current = None;
+        store.save_session(&session).unwrap();
+        assert_eq!(store.session().unwrap(), Some(session));
     }
 }

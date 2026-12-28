@@ -1,6 +1,6 @@
 //! The bar at the bottom.
 
-use codetta_core::clock;
+use codetta_core::{clock, queue::Repeat};
 use codetta_player::Status;
 use gpui_kit::{prelude::*, *};
 
@@ -28,6 +28,16 @@ impl Library {
             _ => format!("{} / {}", clock(position), clock(duration)),
         };
         let volume = format!("vol {}", playback.volume);
+        let shuffle = if playback.queue().shuffle() {
+            "shuffle · "
+        } else {
+            ""
+        };
+        let repeat = match playback.queue().repeat() {
+            Repeat::Off => "",
+            Repeat::All => "repeat all · ",
+            Repeat::One => "repeat one · ",
+        };
         let cover = self.cover_of_playing();
 
         div()
@@ -89,7 +99,7 @@ impl Library {
                             .text_right()
                             .text_color(rgb(theme::MUTED))
                             .child(div().child(time))
-                            .child(div().child(format!("{state}{volume}"))),
+                            .child(div().child(format!("{state}{shuffle}{repeat}{volume}"))),
                     ),
             )
     }

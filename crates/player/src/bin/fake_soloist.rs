@@ -173,6 +173,7 @@ fn serve(stream: TcpStream, data_dir: &Path) -> Result<(), Error> {
                 playback.uri = playback.queue.pop_front().unwrap_or_default();
                 playback.ms = 0;
             }
+            "set_repeat_track" => assert!(message["enabled"].is_boolean()),
             "get_state" => {}
             other => {
                 let error = format!("unknown command {other}");

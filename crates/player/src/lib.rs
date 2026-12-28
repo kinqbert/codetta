@@ -31,6 +31,8 @@ pub enum PlayerCommand {
     Enqueue(String),
     /// Milliseconds from the start.
     Seek(u64),
+    /// Whether to play the current track again when it ends.
+    SetRepeat(bool),
     /// 0 to 100.
     SetVolume(u8),
     /// Asks for the full state again.

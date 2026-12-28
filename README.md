@@ -46,6 +46,8 @@ Linux. Quit Codetta and run it again to update.
 | `e`, Shift+E                             | Add to the queue, play next                      |
 | Shift+J/K, Shift+up/down                 | Move a song in the queue                         |
 | `x`                                      | Remove from the open playlist or the queue       |
+| Shift+S, Shift+R                         | Shuffle; repeat all, one, off                    |
+| `y`                                      | History                                          |
 | Space, left/right, `-` `=`               | Pause, seek, volume                              |
 | Cmd+R or Ctrl+R, Cmd+Q or Ctrl+Q         | Sync, quit                                       |
 
@@ -53,6 +55,9 @@ Media keys and the system's own player controls work too, once a song has played
 
 Closing the window (Cmd+W or Ctrl+W) keeps the music playing. Click the Dock icon or
 start Codetta again to get it back. On Linux, closing it while nothing plays quits.
+
+Codetta remembers the queue between runs, and keeps a history of what you played in its
+own database. The history stays on this machine.
 
 ## Test
 

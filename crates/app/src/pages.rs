@@ -27,6 +27,8 @@ pub enum Page {
     Artist(String),
     Search(String),
     Queue,
+    /// What played, by day.
+    History,
 }
 
 impl Page {
@@ -40,6 +42,7 @@ impl Page {
             Page::Artist(_) => "Artist".into(),
             Page::Search(_) => "Search".into(),
             Page::Queue => "Queue".into(),
+            Page::History => "History".into(),
         }
     }
 
@@ -76,6 +79,18 @@ fn read(store: &Store, page: &Page) -> Option<Local> {
         }
         Page::Playlist(playlist) => tracks(store.playlist_tracks(&playlist.uri).ok()?),
         Page::Search(query) => tracks(store.search(query).ok()?),
+        Page::History => {
+            let mut rows = Vec::new();
+            let mut last = String::new();
+            for (day, track) in store.recent_plays().ok()? {
+                if day != last {
+                    rows.push(Row::Heading(day.clone()));
+                    last = day;
+                }
+                rows.push(Row::Track(track));
+            }
+            rows
+        }
         Page::Album { .. } | Page::Artist(_) | Page::Queue => Vec::new(),
     };
     let outdated = match page {
@@ -299,7 +314,7 @@ impl Library {
         self.find_playing_cover(cx);
         if self.play_when_loaded && !self.incomplete && self.loading.is_none() {
             self.play_when_loaded = false;
-            self.play_from(0, cx);
+            self.play_page(cx);
         }
     }
 
@@ -330,7 +345,7 @@ impl Library {
                     .update(cx, |playback, cx| playback.jump(index, cx));
             }
             // The other results are not a list anyone wants to hear.
-            (Row::Track(track), Page::Search(_)) => {
+            (Row::Track(track), Page::Search(_) | Page::History) => {
                 self.playback
                     .update(cx, |playback, cx| playback.play(vec![track], 0, cx));
             }
@@ -355,6 +370,17 @@ impl Library {
             .update(cx, |playback, cx| playback.play(tracks, index, cx));
     }
 
+    /// Plays all of this page, from a random track if shuffled.
+    fn play_page(&mut self, cx: &mut Context<Self>) {
+        let tracks = self.rows.iter().filter_map(|row| match row {
+            Row::Track(track) => Some(track.clone()),
+            _ => None,
+        });
+        let tracks = tracks.collect();
+        self.playback
+            .update(cx, |playback, cx| playback.play_all(tracks, cx));
+    }
+
     /// Plays the selected playlist or album, or else the page we are on.
     pub fn play_all(&mut self, cx: &mut Context<Self>) {
         let page = match (self.rows.get(self.selected).cloned(), &self.page) {
@@ -364,8 +390,8 @@ impl Library {
                 uri: album.uri,
                 name: album.title,
             },
-            (_, Page::Queue | Page::Search(_) | Page::Playlists) => return,
-            _ => return self.play_from(0, cx),
+            (_, Page::Queue | Page::Search(_) | Page::Playlists | Page::History) => return,
+            _ => return self.play_page(cx),
         };
         self.open_page(page, cx);
         self.play_when_loaded = true;

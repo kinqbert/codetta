@@ -2,6 +2,7 @@ mod bench;
 mod covers;
 mod instance;
 mod library;
+mod listening;
 mod media;
 mod memory;
 mod pages;

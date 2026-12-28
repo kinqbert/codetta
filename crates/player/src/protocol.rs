@@ -11,6 +11,7 @@ pub fn encode(command: &PlayerCommand) -> String {
         PlayerCommand::Play(Some(uri)) => json!({ "command": "play", "uri": uri }),
         PlayerCommand::Next => json!({ "command": "skip_next" }),
         PlayerCommand::Enqueue(uri) => json!({ "command": "add_to_queue", "uri": uri }),
+        PlayerCommand::SetRepeat(on) => json!({ "command": "set_repeat_track", "enabled": on }),
         PlayerCommand::Pause => json!({ "command": "pause" }),
         PlayerCommand::Seek(ms) => json!({ "command": "seek", "position_ms": ms }),
         PlayerCommand::SetVolume(volume) => {
