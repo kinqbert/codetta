@@ -19,6 +19,15 @@ in for your library. The login is kept in the system keychain.
 macOS needs Xcode's command line tools (`xcode-select --install`). Linux needs
 the development packages listed in `.github/workflows/ci.yml`.
 
+## Install
+
+```sh
+packaging/install.sh
+```
+
+This builds Codetta and puts it in `~/Applications` on macOS, or in your launcher on
+Linux. Quit Codetta and run it again to update.
+
 ## Keys
 
 | Key                                      | Does                                             |

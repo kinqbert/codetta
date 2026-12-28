@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Codetta
+Comment=Play your music library
+Exec="@BIN@"
+Icon=codetta
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=codetta

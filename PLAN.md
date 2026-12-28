@@ -207,7 +207,7 @@ Each milestone ends with something that runs. Do not start the next until its "d
 
 - [ ] Command palette, configurable keybindings
 - [x] Media keys and Now Playing on macOS, MPRIS on Linux
-- [ ] Close the window but keep playing, freeing UI memory
+- [x] Close the window but keep playing, freeing UI memory
 - [ ] Themes, narrow layout
 - [ ] A local `.app` for the Dock on macOS, and a `.desktop` file on Linux
 

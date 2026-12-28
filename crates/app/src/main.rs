@@ -114,6 +114,8 @@ fn show_window(cx: &mut App) {
     let window = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(560.0), px(800.0)), cx)),
         window_min_size: Some(size(px(280.0), px(320.0))),
+        // Matches the desktop entry, which has the icon.
+        app_id: Some("codetta".into()),
         titlebar: Some(TitlebarOptions {
             title: Some("Codetta".into()),
             ..Default::default()
