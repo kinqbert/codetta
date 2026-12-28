@@ -23,6 +23,8 @@ const BANDS: [&str; 10] = [
     "Tin Atlas",
 ];
 
+const URI: &str = "codetta:demo:";
+
 /// Deterministic scramble (splitmix64), so every run shows the same library.
 fn mix(n: u64) -> u64 {
     let mut z = n.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -40,12 +42,18 @@ fn pick<'a>(words: &[&'a str], n: u64) -> &'a str {
 pub fn track(index: u32) -> Track {
     let r = mix(index as u64);
     Track {
+        uri: format!("{URI}{index}"),
         title: format!("{} {}", pick(&ADJECTIVES, r), pick(&NOUNS, r >> 8)),
         artist: pick(&BANDS, r >> 16).to_owned(),
         album: format!("{} {}", pick(&NOUNS, r >> 24), 1 + (r >> 32) % 9),
         seconds: 110 + ((r >> 40) % 260) as u32,
         cover: CoverId(index),
     }
+}
+
+/// The demo track behind a URI made by [`track`].
+pub fn find(uri: &str) -> Option<Track> {
+    Some(track(uri.strip_prefix(URI)?.parse().ok()?))
 }
 
 pub fn library(count: u32) -> Vec<Track> {
@@ -84,6 +92,8 @@ mod tests {
     fn library_is_deterministic() {
         assert_eq!(library(50), library(50));
         assert_ne!(track(1), track(2));
+        assert_eq!(find(&track(7).uri), Some(track(7)));
+        assert_eq!(find("spotify:track:7"), None);
     }
 
     #[test]

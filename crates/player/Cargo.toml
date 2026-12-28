@@ -5,3 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-channel = "2"
+async-tungstenite = { version = "0.35.0", default-features = false, features = ["handshake"] }
+codetta-core.workspace = true
+serde_json = "1"
+smol = "2"
+
+[target."cfg(unix)".dependencies]
+libc.workspace = true

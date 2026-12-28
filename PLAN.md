@@ -1,6 +1,6 @@
 # Codetta: project plan
 
-A small, fast, native Spotify client in Rust. A *codetta* is a short closing passage in a piece of music: small by definition.
+A small, fast, native Spotify client in Rust. A _codetta_ is a short closing passage in a piece of music: small by definition.
 
 Status: planning. Last updated: 2026-12-28.
 
@@ -12,19 +12,23 @@ Status: planning. Last updated: 2026-12-28.
 
 ### Budgets
 
-| What | Target |
-|---|---|
-| App RAM, library open and playing | under 120 MB |
-| App + Soloist RAM | under 180 MB |
-| Decoded covers in memory | under 30 MB (12 MB cache, plus GPUI's copy on the GPU) |
-| Frame time while scrolling | under 8 ms (120 Hz); stretch 6 ms (160 Hz) |
-| Cold start to a usable library, from cache | under 500 ms |
-| Input to visible response | next frame |
-| CPU when paused and idle | about 0% |
+| What                                       | Target                                                 |
+| ------------------------------------------ | ------------------------------------------------------ |
+| App RAM, library open and playing          | under 120 MB                                           |
+| App + Soloist RAM                          | under 180 MB                                           |
+| Decoded covers in memory                   | under 30 MB (12 MB cache, plus GPUI's copy on the GPU) |
+| Frame time while scrolling                 | under 8 ms (120 Hz); stretch 6 ms (160 Hz)             |
+| Cold start to a usable library, from cache | under 500 ms                                           |
+| Input to visible response                  | next frame                                             |
+| CPU when paused and idle                   | about 0%                                               |
 
 These are targets, not measurements. Replace them with real numbers after M0.
 
 Measure RAM as the **Memory** column in Activity Monitor (physical footprint), not RSS. Use a release build, after 5 minutes of use. Record the official Spotify app and all its helper processes as the baseline.
+
+### Audience
+
+One user, on one Mac and one Linux PC. No public releases, so no signing, notarization or polished onboarding.
 
 ### Not in v1
 
@@ -33,18 +37,18 @@ Podcasts, audiobooks, lyrics, social features, downloads or offline playback, a 
 ## Platforms
 
 - **macOS, Apple Silicon:** primary; all budgets apply here.
-- **Linux, Wayland:** secondary; must build and run.
+- **Linux x86_64, Wayland (Bazzite, niri):** secondary; must build and run. Build inside a Fedora distrobox, since the base system is read-only.
 - **Intel Macs:** unsupported, because Soloist has no build for them.
 
 ## Key decisions
 
-| Area | Choice | Why |
-|---|---|---|
-| UI | GPUI through `gpui-kit` | Native GPU rendering, no webview, full control of the look |
-| Audio | Spotify Soloist as a child process | Official player; librespot is refused audio keys on a growing number of accounts |
-| Private data | `librespot-core` session and spclient | Avoids reverse-engineering auth ourselves |
-| Public data | Web API, Personal tier | Search, and a fallback for metadata |
-| Storage | SQLite (`rusqlite`) with FTS5 | Instant start, local search, library stays out of RAM |
+| Area         | Choice                                | Why                                                                              |
+| ------------ | ------------------------------------- | -------------------------------------------------------------------------------- |
+| UI           | GPUI through `gpui-kit`               | Native GPU rendering, no webview, full control of the look                       |
+| Audio        | Spotify Soloist as a child process    | Official player; librespot is refused audio keys on a growing number of accounts |
+| Private data | `librespot-core` session and spclient | Avoids reverse-engineering auth ourselves                                        |
+| Public data  | Web API, Personal tier                | Search, and a fallback for metadata                                              |
+| Storage      | SQLite (`rusqlite`) with FTS5         | Instant start, local search, library stays out of RAM                            |
 
 Versions on crates.io on 2026-12-28: `gpui` 0.3.0, `gpui-kit` 1.2.0, `librespot-core` 0.8.0, `rusqlite` 0.44.0.
 
@@ -80,11 +84,11 @@ user input -> app -> command -> core -> spotify / player
 
 The `spotify` crate has one gateway that picks a source per request:
 
-| Data | First choice | Fallback |
-|---|---|---|
-| Liked Songs, playlists, folders | private API | Web API, where supported |
-| Track, album, artist metadata | private API | Web API |
-| Search | local FTS5, then Web API | local results only |
+| Data                            | First choice             | Fallback                 |
+| ------------------------------- | ------------------------ | ------------------------ |
+| Liked Songs, playlists, folders | private API              | Web API, where supported |
+| Track, album, artist metadata   | private API              | Web API                  |
+| Search                          | local FTS5, then Web API | local results only       |
 
 Treat private responses as unstable: parse leniently, log unknown shapes, and keep showing cached data when a call fails. Honor `Retry-After` on 429 responses. Check that every login belongs to the same account.
 
@@ -109,10 +113,27 @@ What we have to handle:
 
 - **Setup:** the user needs Premium, their own API key, and a one-time pairing from the Spotify app on the same network.
 - **API key:** pass it through `soloist setup-api-key` on stdin. Never put it in arguments, logs or our own config.
-- **Expiry:** builds stop working after 90 days. Warn early and link to the official download page.
-- **Redistribution:** not allowed. Users download Soloist themselves.
+- **Expiry:** builds stop working after 90 days (exit code 10). Update in the background well before that.
+- **Redistribution:** not allowed, so never bundle or mirror the binary. Codetta downloads it from Spotify's server on the user's machine, after they agree. See "Installing Soloist".
 - **Queue:** entries can be added but not reordered or removed. See M4.
 - **Lifecycle:** restart after a crash, and stop it when the app quits.
+
+### Installing Soloist
+
+Setup happens once per machine, from a plain settings screen:
+
+1. **Download:** a button fetches the build for this OS and CPU from `soloist-builds.spotifycdn.com`.
+2. **Key:** paste it into a field. Codetta sends it to `soloist setup-api-key` on stdin.
+3. **Pair:** pick this machine in the Spotify app's device list. Name each one differently, such as "Codetta Mac" and "Codetta PC".
+
+Rules for the downloader:
+
+- HTTPS to Spotify's host only. No mirrors and no redirects to other hosts.
+- Spotify publishes no checksums. On macOS, check the code signature with `codesign` and pin the team ID once confirmed from a real build.
+- Unpack into a temporary folder, reject paths that escape it, run `soloist --version`, then swap it in with a rename.
+- Keep the previous build until the new one has started, so a bad update can be rolled back.
+- Check for updates weekly, and install only while nothing is playing.
+- If the download fails, link the official page and let the user pick a file.
 
 ### Images
 
@@ -148,11 +169,12 @@ Each milestone ends with something that runs. Do not start the next until its "d
 ### M1: Playback spike
 
 - [ ] Spawn Soloist, connect, reconnect
-- [ ] First-run flow: locate the binary, save the key, pair
+- [ ] Soloist downloader and updater
+- [ ] Setup screen: download, key, pair
 - [ ] Play a hardcoded track; pause, seek, volume
 - [ ] Player bar driven by real events
 
-**Done when:** a track plays reliably on the target Mac, and killing Soloist recovers without restarting the app.
+**Done when:** a track plays reliably on both machines, Soloist starts and stops with the app, and killing it recovers without a restart.
 
 ### M2: Login and library
 
@@ -187,7 +209,7 @@ Each milestone ends with something that runs. Do not start the next until its "d
 - [ ] Media keys and Now Playing on macOS, MPRIS on Linux
 - [ ] Close the window but keep playing, freeing UI memory
 - [ ] Themes, narrow layout
-- [ ] Packaging
+- [ ] A local `.app` for the Dock on macOS, and a `.desktop` file on Linux
 
 **Done when:** all budgets are met with real data.
 
@@ -201,14 +223,15 @@ Each milestone ends with something that runs. Do not start the next until its "d
 
 ## Risks
 
-| Risk | Impact | Response |
-|---|---|---|
-| Private API changes | Library or metadata breaks | Gateway with Web API fallback, cache keeps working |
-| Private API use likely breaches Spotify's terms | Possible account action | Spare account for development, low request rate, no downloading |
-| Soloist changes or is withdrawn | No audio | `Player` trait isolates it |
-| GPUI breaking changes | Upgrade work | Pin versions, upgrade between milestones only |
-| GPU memory exceeds the budget | Main goal missed | Tested first, in M0 |
-| Scope creep | Never finished | The "Not in v1" list |
+| Risk                                            | Impact                     | Response                                                        |
+| ----------------------------------------------- | -------------------------- | --------------------------------------------------------------- |
+| Private API changes                             | Library or metadata breaks | Gateway with Web API fallback, cache keeps working              |
+| Private API use likely breaches Spotify's terms | Possible account action    | Spare account for development, low request rate, no downloading |
+| Soloist changes or is withdrawn                 | No audio                   | `Player` trait isolates it                                      |
+| Spotify objects to automatic downloads          | Harder setup               | Fall back to linking the official page                          |
+| GPUI breaking changes                           | Upgrade work               | Pin versions, upgrade between milestones only                   |
+| GPU memory exceeds the budget                   | Main goal missed           | Tested first, in M0                                             |
+| Scope creep                                     | Never finished             | The "Not in v1" list                                            |
 
 ## Rules for the repo
 

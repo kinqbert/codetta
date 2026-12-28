@@ -2,6 +2,8 @@ mod bench;
 mod covers;
 mod library;
 mod memory;
+mod playback;
+mod player_bar;
 mod theme;
 
 use std::{process::exit, time::Duration};
@@ -14,12 +16,14 @@ actions!(codetta, [Quit]);
 const HELP: &str = "\
 codetta [options]
 
+  --demo         play made-up tracks silently, without Soloist
   --tracks N     demo tracks to generate (default 10000)
   --cover-mb N   limit for decoded covers in RAM (default 12)
-  --bench SECS   scroll on its own for SECS, print a report, quit
+  --bench SECS   scroll the demo for SECS, print a report, quit
   --empty        open a blank window and nothing else, to measure GPUI alone";
 
 pub struct Options {
+    demo: bool,
     tracks: u32,
     cover_mb: usize,
     bench: Option<Duration>,
@@ -28,6 +32,7 @@ pub struct Options {
 
 fn options() -> Result<Options, String> {
     let mut options = Options {
+        demo: false,
         tracks: 10_000,
         // GPUI keeps a second copy on the GPU, so this costs about twice as much.
         cover_mb: 12,
@@ -42,9 +47,13 @@ fn options() -> Result<Options, String> {
                 .ok_or(format!("{arg} needs a whole number"))
         };
         match arg.as_str() {
+            "--demo" => options.demo = true,
             "--tracks" => options.tracks = number()?,
             "--cover-mb" => options.cover_mb = number()? as usize,
-            "--bench" => options.bench = Some(Duration::from_secs(number()? as u64)),
+            "--bench" => {
+                options.bench = Some(Duration::from_secs(number()? as u64));
+                options.demo = true;
+            }
             "--empty" => options.empty = true,
             "--help" | "-h" => {
                 println!("{HELP}");

@@ -8,6 +8,7 @@ pub struct CoverId(pub u32);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Track {
+    pub uri: String,
     pub title: String,
     pub artist: String,
     pub album: String,
