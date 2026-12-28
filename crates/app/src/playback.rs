@@ -13,9 +13,13 @@ use codetta_player::{
     install::Installer,
     soloist::{self, Config},
 };
+use codetta_spotify::CoverLoader;
 use gpui_kit::{Context, PathPromptOptions, Task};
 
-use crate::paths::{cache_dir, data_dir};
+use crate::{
+    media::{Media, MediaKey, Shown},
+    paths::{cache_dir, data_dir},
+};
 
 /// Soloist only confirms that it received a command. Ask for the real state
 /// this long after the last one, in case nothing came of it.
@@ -63,6 +67,9 @@ pub struct Playback {
     ticker: Option<Task<()>>,
     queue: Queue,
     hand_over: Option<Task<()>>,
+    /// The system's media controls, once something has played.
+    media: Option<Media>,
+    pub cover_loader: Option<CoverLoader>,
     installer: Option<Installer>,
     updater: Option<Task<()>>,
     /// A download is running.
@@ -77,6 +84,10 @@ impl Playback {
             async {}
         })
         .detach();
+
+        if !demo {
+            cx.observe_self(Self::update_media).detach();
+        }
 
         let mut this = Self {
             player: None,
@@ -93,6 +104,8 @@ impl Playback {
             ticker: None,
             queue: Queue::default(),
             hand_over: None,
+            media: None,
+            cover_loader: None,
             installer: data_dir().map(|dir| Installer::new(dir.join("soloist-app"))),
             updater: None,
             fetching: false,
@@ -279,6 +292,50 @@ impl Playback {
             }));
         }
         sent
+    }
+
+    // Media keys
+
+    pub fn press(&mut self, key: MediaKey, cx: &mut Context<Self>) {
+        match key {
+            MediaKey::Play if self.advancing() => {}
+            MediaKey::Pause if !self.advancing() => {}
+            MediaKey::Play | MediaKey::Pause | MediaKey::Toggle => self.toggle(cx),
+            MediaKey::Next => self.next(cx),
+            MediaKey::Previous => self.previous(cx),
+            MediaKey::SeekTo(ms) => self.seek(ms, cx),
+            #[cfg(target_os = "linux")]
+            MediaKey::SeekBy(ms) => self.seek_by(ms, cx),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn media(&mut self) -> Option<&mut Media> {
+        self.media.as_mut()
+    }
+
+    /// Tells the system what plays. Runs after every change here, so
+    /// [`Media::show`] leaves out what the system knows already.
+    fn update_media(&mut self, cx: &mut Context<Self>) {
+        // Another player may have the media keys. Take them only to play.
+        if self.media.is_none() && self.status != Status::Playing {
+            return;
+        }
+        let shown = self.track.as_ref().map(|track| {
+            let queued = self.queue.current();
+            Shown {
+                uri: track.uri.clone(),
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: queued.map_or(String::new(), |track| track.album.clone()),
+                duration_ms: track.duration_ms,
+                cover: queued.and_then(|track| track.cover),
+                playing: self.advancing(),
+            }
+        });
+        let position = self.position();
+        let media = self.media.get_or_insert_with(|| Media::new(cx));
+        media.show(shown, position, self.cover_loader.as_ref(), cx);
     }
 
     // Connection

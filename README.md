@@ -40,6 +40,8 @@ the development packages listed in `.github/workflows/ci.yml`.
 | Space, left/right, `-` `=`               | Pause, seek, volume                              |
 | Cmd+R or Ctrl+R, Cmd+Q or Ctrl+Q         | Sync, quit                                       |
 
+Media keys and the system's own player controls work too, once a song has played.
+
 ## Test
 
 ```sh

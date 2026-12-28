@@ -3,7 +3,7 @@
 //!
 //! Text in the file `fake-exit` in the data directory makes it exit at once
 //! with that code. It starts logged out if `fake-logged-out` exists, and logs in
-//! when that file is deleted.
+//! when that file is deleted. With `fake-playing`, a song is already playing.
 
 use std::{
     collections::VecDeque,
@@ -117,6 +117,10 @@ fn serve(stream: TcpStream, data_dir: &Path) -> Result<(), Error> {
         volume: 40,
         queue: VecDeque::new(),
     };
+    if data_dir.join("fake-playing").exists() {
+        playback.uri = "spotify:track:fake".into();
+        playback.status = "playing";
+    }
     let mut logged_in = !data_dir.join("fake-logged-out").exists();
     send(
         &mut socket,

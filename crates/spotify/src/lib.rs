@@ -5,7 +5,7 @@ mod keychain;
 mod private;
 mod service;
 
-pub use covers::CoverLoader;
+pub use covers::{CoverLoader, cover_url, larger_cover};
 pub use service::{Change, LibraryEvent, LibraryService, Remote};
 
 /// Why a request to Spotify failed.

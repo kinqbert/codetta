@@ -1,6 +1,7 @@
 mod bench;
 mod covers;
 mod library;
+mod media;
 mod memory;
 mod pages;
 mod panels;

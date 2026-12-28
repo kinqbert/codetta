@@ -20,6 +20,7 @@ const HOST: &str = "https://i.scdn.co/image";
 
 type Job = ([u8; 20], Sender<Vec<u8>>);
 
+#[derive(Clone)]
 pub struct CoverLoader {
     jobs: Sender<Job>,
 }
@@ -65,16 +66,35 @@ impl CoverLoader {
     }
 }
 
+/// Where Spotify has this cover.
+pub fn cover_url(id: [u8; 20]) -> String {
+    let mut url = format!("{HOST}/");
+    for byte in id {
+        write!(url, "{byte:02x}").ok();
+    }
+    url
+}
+
+/// The same cover at 300 pixels instead of 64. Album covers have their size in
+/// the first half of the ID. Spotify doesn't promise that, so be ready for the
+/// result not to exist.
+pub fn larger_cover(mut id: [u8; 20]) -> [u8; 20] {
+    const SMALL: [u8; 8] = [0xab, 0x67, 0x61, 0x6d, 0x00, 0x00, 0x48, 0x51];
+    const MEDIUM: [u8; 8] = [0xab, 0x67, 0x61, 0x6d, 0x00, 0x00, 0x1e, 0x02];
+    if id[..8] == SMALL {
+        id[..8].copy_from_slice(&MEDIUM);
+    }
+    id
+}
+
 fn load(folder: &Path, id: [u8; 20], agent: &Agent) -> Option<Vec<u8>> {
-    let name = id.iter().fold(String::new(), |mut name, byte| {
-        write!(name, "{byte:02x}").ok();
-        name
-    });
-    let path = folder.join(&name);
+    let url = cover_url(id);
+    let name = &url[HOST.len() + 1..];
+    let path = folder.join(name);
     if let Ok(file) = fs::read(&path) {
         return Some(file);
     }
-    let mut answer = agent.get(format!("{HOST}/{name}")).call().ok()?;
+    let mut answer = agent.get(&url).call().ok()?;
     let file = answer.body_mut().read_to_vec().ok()?;
     // Renamed into place, so a crash can't leave half a file behind.
     let partial = folder.join(format!("{name}.partial"));

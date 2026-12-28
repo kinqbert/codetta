@@ -215,6 +215,7 @@ impl Library {
                 Err(reason) => account = LibraryEvent::Failed(reason),
             }
             loader = paths::cache_dir().and_then(|dir| CoverLoader::start(dir.join("covers")).ok());
+            playback.update(cx, |playback, _| playback.cover_loader = loader.clone());
         }
         if let Some(service) = &service {
             let events = service.events();
