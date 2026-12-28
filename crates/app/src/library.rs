@@ -82,7 +82,8 @@ actions!(
         MoveDown,
         ToggleShuffle,
         ChangeRepeat,
-        ShowHistory
+        ShowHistory,
+        ToggleKeys
     ]
 );
 
@@ -134,6 +135,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-s", ToggleShuffle, context),
         KeyBinding::new("shift-r", ChangeRepeat, context),
         KeyBinding::new("y", ShowHistory, context),
+        KeyBinding::new("?", ToggleKeys, context),
+        KeyBinding::new("?", ToggleKeys, Some("Keys")),
+        KeyBinding::new("escape", ToggleKeys, Some("Keys")),
+        KeyBinding::new("backspace", ToggleKeys, Some("Keys")),
+        KeyBinding::new("space", TogglePause, Some("Keys")),
         KeyBinding::new("shift-up", MoveUp, context),
         KeyBinding::new("shift-k", MoveUp, context),
         KeyBinding::new("shift-down", MoveDown, context),
@@ -160,6 +166,8 @@ pub struct Library {
     pub selected: usize,
     pub scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
+    /// The list of keys is on screen, instead of the rows.
+    pub showing_keys: bool,
     pub search: Entity<InputState>,
     pub notice: Option<String>,
     pub notice_timer: Option<Task<()>>,
@@ -269,6 +277,7 @@ impl Library {
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             focus,
+            showing_keys: false,
             playback,
             covers: Covers::new(options.cover_mb * 1024 * 1024, loader),
             bench: options.bench.map(Bench::new),
@@ -551,7 +560,7 @@ impl Library {
         let memory = memory::used().map_or("n/a".into(), |m| format!("{:.0} MB", mb(m)));
         div()
             .flex_none()
-            .h(px(28.0))
+            .h(px(36.0))
             .px_3()
             .flex()
             .items_center()
@@ -562,11 +571,19 @@ impl Library {
             .border_color(rgb(theme::LINE))
             .gap_3()
             .child(left.min_w_0().truncate())
-            .child(div().flex_none().child(format!(
-                "app {memory} · {} covers, {:.1} MB",
-                self.covers.len(),
-                mb(self.covers.bytes() as u64)
-            )))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(format!(
+                        "app {memory} · {} covers, {:.1} MB",
+                        self.covers.len(),
+                        mb(self.covers.bytes() as u64)
+                    ))
+                    .child(button("keys", "Keys", "?", ToggleKeys)),
+            )
     }
 }
 
@@ -705,6 +722,9 @@ impl Render for Library {
                 window.focus(&this.focus, cx);
                 this.open_page(Page::History, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleKeys, window, cx| {
+                this.toggle_keys(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ShowQueue, window, cx| this.show_queue(window, cx)))
             .on_action(cx.listener(|this, _: &AddToQueue, _, cx| this.enqueue(false, cx)))
             .on_action(cx.listener(|this, _: &PlayNext, _, cx| this.enqueue(true, cx)))
@@ -720,15 +740,18 @@ impl Render for Library {
             .child(
                 // Only here, so its single-letter keys don't reach the search field.
                 div()
-                    .key_context("Library")
+                    .key_context(if self.showing_keys { "Keys" } else { "Library" })
                     .track_focus(&self.focus)
                     .flex_1()
                     .min_h_0()
-                    .child(
+                    .child(if self.showing_keys {
+                        self.key_list().into_any_element()
+                    } else {
                         uniform_list("rows", self.rows.len(), cx.processor(Self::rows))
                             .track_scroll(&self.scroll)
-                            .size_full(),
-                    ),
+                            .size_full()
+                            .into_any_element()
+                    }),
             )
             .children(self.panel(cx))
             .child(self.player_bar(cx))
@@ -771,6 +794,19 @@ mod tests {
             assert_eq!(playback.status, Status::Paused);
             assert!(playback.position() >= SEEK_STEP as u64);
             assert_eq!(playback.volume, 50);
+        });
+
+        // The list of keys takes over: songs can't be changed behind it.
+        cx.simulate_keystrokes("? j enter space");
+        library.read_with(cx, |library, cx| {
+            assert!(library.showing_keys);
+            assert_eq!(library.selected, 2);
+            assert_eq!(library.playback.read(cx).status, Status::Playing);
+        });
+        cx.simulate_keystrokes("space escape j");
+        library.read_with(cx, |library, _| {
+            assert!(!library.showing_keys);
+            assert_eq!(library.selected, 3);
         });
 
         // Without the window, all of it goes except for the player.

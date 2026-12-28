@@ -108,6 +108,7 @@ fn read(store: &Store, page: &Page) -> Option<Local> {
 
 impl Library {
     pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.showing_keys = false;
         // The demo only has the one page.
         if page == self.page || self.database.is_none() {
             return;
@@ -125,6 +126,7 @@ impl Library {
 
     /// Always one step from home, however we got here.
     pub fn show_playlists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.showing_keys = false;
         if self.page == Page::Playlists || self.database.is_none() {
             return;
         }
@@ -139,6 +141,8 @@ impl Library {
     }
 
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.showing_keys = false;
+        cx.notify();
         let Some((page, selected)) = self.history.pop() else {
             return;
         };

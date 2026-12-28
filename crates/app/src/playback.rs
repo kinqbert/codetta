@@ -79,6 +79,8 @@ pub struct Playback {
     reported: Option<NowPlaying>,
     /// Go here as soon as the track plays.
     resume_at: Option<u64>,
+    /// Asked to play while Soloist was still starting.
+    play_when_ready: bool,
     pub listening: Listening,
     /// The system's media controls, once something has played.
     media: Option<Media>,
@@ -123,6 +125,7 @@ impl Playback {
             unloaded: None,
             reported: None,
             resume_at: None,
+            play_when_ready: false,
             listening: Listening::default(),
             media: None,
             cover_loader: None,
@@ -167,18 +170,34 @@ impl Playback {
 
     /// Plays a list from the given track on.
     pub fn play(&mut self, tracks: Vec<Track>, index: usize, cx: &mut Context<Self>) {
-        if self.stage == Stage::Ready {
-            let step = self.queue.start(tracks, index);
-            self.follow(step, cx);
-        }
+        self.play_from(|queue| queue.start(tracks, index), cx);
     }
 
     /// Plays all of a list, from a random track if shuffled.
     pub fn play_all(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
-        if self.stage == Stage::Ready {
-            let step = self.queue.start_all(tracks);
-            self.follow(step, cx);
+        self.play_from(|queue| queue.start_all(tracks), cx);
+    }
+
+    /// Plays what `pick` takes from the queue, as soon as Soloist is there.
+    fn play_from(&mut self, pick: impl FnOnce(&mut Queue) -> Option<Step>, cx: &mut Context<Self>) {
+        match self.stage {
+            Stage::Ready => {
+                let step = pick(&mut self.queue);
+                self.follow(step, cx);
+            }
+            Stage::Starting if pick(&mut self.queue).is_some() => {
+                self.finish_track(cx);
+                self.track = self.queue.current().map(now_playing);
+                self.unload(0, cx);
+                self.play_when_ready = true;
+                cx.notify();
+            }
+            _ => {}
         }
+    }
+
+    pub fn plays_when_ready(&self) -> bool {
+        self.play_when_ready
     }
 
     pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
@@ -241,10 +260,7 @@ impl Playback {
 
     /// Plays a track from the queue now.
     pub fn jump(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.stage == Stage::Ready {
-            let step = self.queue.jump(index);
-            self.follow(step, cx);
-        }
+        self.play_from(|queue| queue.jump(index), cx);
     }
 
     pub fn edit_queue(&mut self, edit: impl FnOnce(&mut Queue), cx: &mut Context<Self>) {
@@ -324,6 +340,10 @@ impl Playback {
 
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         let Some(track) = &self.track else { return };
+        if self.stage == Stage::Starting {
+            self.play_when_ready = !self.play_when_ready;
+            return cx.notify();
+        }
         if let Some(position) = self.unloaded {
             let uri = track.uri.clone();
             self.follow(Some(Step::Play(uri)), cx);
@@ -480,8 +500,11 @@ impl Playback {
                     Connection::Expired => self.stage = Stage::Expired,
                     Connection::Failed(reason) => self.stage = Stage::Failed(reason),
                 }
-                if matches!(self.stage, Stage::Expired | Stage::Failed(_)) && self.undo_update(cx) {
-                    return;
+                if matches!(self.stage, Stage::Expired | Stage::Failed(_)) {
+                    if self.undo_update(cx) {
+                        return;
+                    }
+                    self.play_when_ready = false;
                 }
                 let position = self.position();
                 self.position = paused_at(position);
@@ -494,13 +517,17 @@ impl Playback {
             PlayerEvent::LoggedIn(true) => {
                 self.stage = Stage::Ready;
                 self.build_works(cx);
-                if let Some(player) = &self.player {
+                if std::mem::take(&mut self.play_when_ready) {
+                    // This asks for the player's state too, a little later.
+                    self.toggle(cx);
+                } else if let Some(player) = &self.player {
                     player.send(PlayerCommand::Refresh).ok();
                 }
             }
             PlayerEvent::LoggedIn(false) => {
                 self.build_works(cx);
                 self.stage = Stage::NeedsPairing;
+                self.play_when_ready = false;
                 self.track = None;
                 self.unloaded = None;
                 self.set_status(Status::Idle, cx);
@@ -1040,6 +1067,36 @@ mod tests {
             assert_eq!(playback.track, Some(song(7)));
             playback.set_status(Status::Idle, cx);
         });
+    }
+
+    #[gpui_kit::test]
+    fn plays_once_soloist_is_ready(cx: &mut TestAppContext) {
+        let (told, commands) = async_channel::unbounded();
+        let (sender, receiver) = async_channel::unbounded();
+        let playback = cx.new(|cx| {
+            let mut playback = Playback::new(true, cx);
+            playback.connect(Box::new(Recorder(told, receiver)), cx);
+            playback
+        });
+        let tracks = vec![codetta_core::demo::track(0), codetta_core::demo::track(1)];
+        playback.update(cx, |playback, cx| {
+            playback.play(tracks, 1, cx);
+            assert_eq!(playback.track, Some(song(1)));
+            assert!(playback.plays_when_ready());
+            // Changed their mind, twice.
+            playback.toggle(cx);
+            assert!(!playback.plays_when_ready());
+            playback.toggle(cx);
+        });
+        assert!(commands.is_empty());
+        sender.try_send(PlayerEvent::LoggedIn(true)).unwrap();
+        cx.run_until_parked();
+        let sent = std::iter::from_fn(|| commands.try_recv().ok());
+        assert!(
+            sent.into_iter()
+                .any(|sent| sent == PlayerCommand::Play(Some(song(1).uri)))
+        );
+        playback.read_with(cx, |playback, _| assert!(!playback.plays_when_ready()));
     }
 
     #[gpui_kit::test]

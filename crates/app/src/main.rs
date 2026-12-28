@@ -1,6 +1,7 @@
 mod bench;
 mod covers;
 mod instance;
+mod keys;
 mod library;
 mod listening;
 mod media;

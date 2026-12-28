@@ -5,17 +5,12 @@ use codetta_spotify::LibraryEvent;
 use gpui_kit::{prelude::*, *};
 
 use crate::{
+    keys,
     library::{
         ChooseSoloist, Download, GetKey, Install, Library, LogIn, PasteKey, Retry, Sync, Terms,
     },
     playback::Stage,
     theme,
-};
-
-const SYNC_KEY: &str = if cfg!(target_os = "macos") {
-    "⌘R"
-} else {
-    "Ctrl+R"
 };
 
 impl Library {
@@ -41,7 +36,7 @@ impl Library {
                     "Couldn't update your library",
                     reason.clone(),
                     vec![
-                        button("sync", "Try again", SYNC_KEY, Sync),
+                        button("sync", "Try again", "⌘R", Sync),
                         button("log-in", "Log in again", "L", LogIn),
                     ],
                 ));
@@ -133,20 +128,19 @@ fn panel(title: &str, text: String, buttons: Vec<Stateful<Div>>) -> Div {
 /// Looks like a field, but only takes a paste: nobody types an API key, and it
 /// saves loading a text input.
 fn key_field() -> Stateful<Div> {
-    let key = if cfg!(target_os = "macos") {
-        "⌘V"
-    } else {
-        "Ctrl+V"
-    };
-    button("key", "Paste your key here", key, PasteKey)
+    button("key", "Paste your key here", "⌘V", PasteKey)
         .border_1()
         .border_color(rgb(theme::MUTED))
         .bg(rgb(theme::BACKGROUND))
 }
 
 pub fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> Stateful<Div> {
+    let key = keys::name(key);
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label.to_owned())
+        .aria_keyshortcuts(key.clone())
         .px_2()
         .py_1()
         .flex()
@@ -156,7 +150,40 @@ pub fn button(id: &'static str, label: &str, key: &str, action: impl Action) -> 
         .cursor_pointer()
         .bg(rgb(theme::LINE))
         .hover(|button| button.bg(rgb(theme::HOVER)))
+        .text_color(rgb(theme::TEXT))
         .child(label.to_owned())
-        .child(div().text_color(rgb(theme::MUTED)).child(key.to_owned()))
+        .child(div().text_color(rgb(theme::MUTED)).child(key))
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+}
+
+/// Says what something does and its key, when the mouse stays on it.
+pub fn tip(
+    label: &'static str,
+    key: &'static str,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| cx.new(|_| Tip(label, key)).into()
+}
+
+struct Tip(&'static str, &'static str);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .flex()
+            .gap_2()
+            .text_xs()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(theme::MUTED))
+            .bg(rgb(theme::BACKGROUND))
+            .text_color(rgb(theme::TEXT))
+            .child(self.0)
+            .child(
+                div()
+                    .text_color(rgb(theme::MUTED))
+                    .child(keys::name(self.1)),
+            )
+    }
 }
