@@ -5,7 +5,7 @@ use std::sync::Arc;
 use codetta_core::{CoverId, demo};
 use codetta_spotify::{CoverLoader, larger_cover, largest_cover};
 use gpui_kit::{Context, RenderImage, Task, Window};
-use image::{Frame, RgbaImage, imageops};
+use image::{DynamicImage, Frame, RgbaImage, imageops};
 use smallvec::smallvec;
 
 /// Nothing we ask for is larger, but don't count on it.
@@ -109,7 +109,7 @@ fn decode(cover: CoverId, file: Option<Vec<u8>>, with_backdrop: bool) -> Option<
             if image.width().max(image.height()) > MAX {
                 image = image.thumbnail(MAX, MAX);
             }
-            let mut image = image.into_rgba8();
+            let mut image = square(image).into_rgba8();
             image.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
             image
         }
@@ -120,6 +120,16 @@ fn decode(cover: CoverId, file: Option<Vec<u8>>, with_backdrop: bool) -> Option<
         image: render(pixels),
         backdrop,
     })
+}
+
+/// The middle of an image. Photos of artists come in any shape.
+pub fn square(image: DynamicImage) -> DynamicImage {
+    let (width, height) = (image.width(), image.height());
+    let side = width.min(height);
+    match width == height {
+        true => image,
+        false => image.crop_imm((width - side) / 2, (height - side) / 2, side, side),
+    }
 }
 
 /// Tiny, blurred and enlarged again: cheap, and nothing sharp is left.
@@ -136,9 +146,30 @@ fn blurred(cover: &RgbaImage) -> RgbaImage {
 
 #[cfg(test)]
 mod tests {
-    use image::{Rgba, RgbaImage};
+    use std::io::Cursor;
 
-    use super::blurred;
+    use codetta_core::CoverId;
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+
+    use super::{blurred, decode};
+
+    #[test]
+    fn a_tall_photo_becomes_its_middle() {
+        // Red, with a green square in the middle.
+        let photo = RgbaImage::from_fn(40, 60, |_, y| match y {
+            10..50 => Rgba([0, 255, 0, 255]),
+            _ => Rgba([255, 0, 0, 255]),
+        });
+        let mut file = Cursor::new(Vec::new());
+        let photo = DynamicImage::from(photo);
+        photo.write_to(&mut file, ImageFormat::Png).unwrap();
+        let shown = decode(CoverId::Spotify([0; 20]), Some(file.into_inner()), false);
+        let image = shown.unwrap().image;
+        let size = image.size(0);
+        assert_eq!((size.width.0, size.height.0), (40, 40));
+        let pixels = image.as_bytes(0).unwrap();
+        assert!(pixels.chunks(4).all(|pixel| pixel == [0, 255, 0, 255]));
+    }
 
     #[test]
     fn text_stays_readable_on_a_white_cover() {

@@ -12,7 +12,7 @@ use gpui_kit::{Context, RenderImage, Task, Window};
 use image::{Frame, RgbaImage, imageops};
 use smallvec::smallvec;
 
-use crate::library::Library;
+use crate::{library::Library, picture::square};
 
 pub struct Covers {
     ready: ByteLru<CoverId, Arc<RenderImage>>,
@@ -105,7 +105,7 @@ fn decode(id: CoverId, file: Option<Vec<u8>>, size: u32) -> Option<Arc<RenderIma
     let pixels = match id {
         CoverId::Demo(id) => RgbaImage::from_raw(size, size, demo::cover_bgra(id, size))?,
         CoverId::Spotify(_) => {
-            let image = image::load_from_memory(&file?).ok()?.into_rgba8();
+            let image = square(image::load_from_memory(&file?).ok()?).into_rgba8();
             let mut image = if image.dimensions() == (size, size) {
                 image
             } else {
