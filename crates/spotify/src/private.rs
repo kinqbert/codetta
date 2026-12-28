@@ -127,10 +127,19 @@ impl Private {
         .map(drop)
     }
 
-    pub fn add_to_playlist(&self, playlist: &str, track: &str) -> Result<(), Error> {
+    /// Adds a track at a position, or else at the end.
+    pub fn add_to_playlist(
+        &self,
+        playlist: &str,
+        track: &str,
+        position: Option<usize>,
+    ) -> Result<(), Error> {
         let content = self.playlist(playlist)?;
         let mut add = Add::new();
-        add.set_add_last(true);
+        match position.and_then(|position| find_place(&content.contents.items, position)) {
+            Some(index) => add.set_from_index(index as i32),
+            None => add.set_add_last(true),
+        }
         add.items = vec![item(track)];
         let mut op = Op::new();
         op.set_kind(op::Kind::ADD);
@@ -560,6 +569,15 @@ fn find_entry(items: &[Item], track: &str, position: usize) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
+/// Where the track at this position is now. `None` after the last one.
+fn find_place(items: &[Item], position: usize) -> Option<usize> {
+    let mut tracks = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.uri().starts_with(TRACK_PREFIX));
+    tracks.nth(position).map(|(index, _)| index)
+}
+
 fn item(uri: &str) -> Item {
     let mut item = Item::new();
     item.set_uri(uri.into());
@@ -829,6 +847,10 @@ mod tests {
         // The playlist moved on since: any copy will do.
         assert_eq!(find_entry(&items, "spotify:track:b", 0), Some(2));
         assert_eq!(find_entry(&items, "spotify:track:gone", 0), None);
+
+        assert_eq!(find_place(&items, 0), Some(0));
+        assert_eq!(find_place(&items, 2), Some(3));
+        assert_eq!(find_place(&items, 3), None);
     }
 
     #[test]

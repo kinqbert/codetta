@@ -11,7 +11,7 @@ use std::{
 
 use codetta_core::{CoverId, Row, clock};
 use codetta_player::soloist;
-use codetta_spotify::{CoverLoader, LibraryEvent, LibraryService, Remote};
+use codetta_spotify::{Change, CoverLoader, LibraryEvent, LibraryService, Remote};
 use gpui_kit::{
     base::input::{Input, InputEvent, InputState},
     prelude::*,
@@ -22,7 +22,7 @@ use crate::{
     Options,
     bench::{Bench, mb},
     covers::Covers,
-    memory,
+    keys, memory,
     pages::Page,
     panels::button,
     paths,
@@ -73,6 +73,8 @@ actions!(
         ToggleLiked,
         AddTo,
         Remove,
+        RemoveFromPlaylist,
+        Undo,
         Next,
         Previous,
         ShowQueue,
@@ -126,6 +128,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-f", ToggleLiked, context),
         KeyBinding::new("a", AddTo, context),
         KeyBinding::new("x", Remove, context),
+        KeyBinding::new("shift-x", RemoveFromPlaylist, context),
+        KeyBinding::new("cmd-z", Undo, context),
+        KeyBinding::new("ctrl-z", Undo, context),
         KeyBinding::new("n", Next, context),
         KeyBinding::new("shift-n", Previous, context),
         KeyBinding::new("q", ShowQueue, context),
@@ -169,6 +174,8 @@ pub struct Library {
     /// The list of keys is on screen, instead of the rows.
     pub showing_keys: bool,
     pub search: Entity<InputState>,
+    /// What would put back the tracks removed from playlists, the last one last.
+    pub undo: Vec<Change>,
     pub notice: Option<String>,
     pub notice_timer: Option<Task<()>>,
     pub reading: Option<Task<()>>,
@@ -261,6 +268,7 @@ impl Library {
             loading: None,
             liked: HashSet::new(),
             search,
+            undo: Vec::new(),
             notice: None,
             notice_timer: None,
             reading: None,
@@ -289,6 +297,11 @@ impl Library {
             LibraryEvent::Changed => return self.load(cx),
             LibraryEvent::Opened(remote, rows) => return self.answered(remote, rows, cx),
             LibraryEvent::Notice(notice) => return self.show_notice(notice, cx),
+            LibraryEvent::Removed(undo) => {
+                self.undo.push(undo);
+                let notice = format!("Removed. {} puts it back", keys::name("⌘Z"));
+                return self.show_notice(notice, cx);
+            }
             // We are online, so covers that failed may work now.
             LibraryEvent::UpToDate => self.covers.retry_failed(),
             _ => {}
@@ -710,6 +723,10 @@ impl Render for Library {
             .on_action(cx.listener(|this, _: &ToggleLiked, _, cx| this.toggle_liked(cx)))
             .on_action(cx.listener(|this, _: &AddTo, _, cx| this.add_to(cx)))
             .on_action(cx.listener(|this, _: &Remove, _, cx| this.remove(cx)))
+            .on_action(cx.listener(|this, _: &RemoveFromPlaylist, _, cx| {
+                this.remove_from_playlist(cx);
+            }))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
             .on_action(self.control(cx, |playback, _: &Next, cx| playback.next(cx)))
             .on_action(self.control(cx, |playback, _: &Previous, cx| playback.previous(cx)))
             .on_action(self.control(cx, |playback, _: &ToggleShuffle, cx| {

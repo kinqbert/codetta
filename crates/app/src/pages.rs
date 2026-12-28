@@ -6,7 +6,7 @@ use codetta_core::{Playlist, Row, Track, queue::Queue, store::Store};
 use codetta_spotify::{Change, Remote};
 use gpui_kit::{base::input::InputState, *};
 
-use crate::library::Library;
+use crate::{keys, library::Library};
 
 /// Wait for a pause in typing before asking Spotify. Local results don't wait.
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
@@ -332,6 +332,7 @@ impl Library {
                 let change = Change::Add {
                     playlist: playlist.uri,
                     track: track.uri.clone(),
+                    position: None,
                 };
                 self.change(change);
                 self.go_back(window, cx);
@@ -457,11 +458,16 @@ impl Library {
     pub fn remove(&mut self, cx: &mut Context<Self>) {
         let index = self.selected;
         match self.page {
+            // This changes the real playlist, so one stray key is not enough.
+            Page::Playlist(_) => {
+                let notice = format!("{} removes it from the playlist", keys::name("⇧X"));
+                self.show_notice(notice, cx);
+            }
             Page::Queue if index < self.rows.len() => self.edit_queue(cx, |queue| {
                 queue.remove(index);
                 index
             }),
-            _ => self.remove_from_playlist(cx),
+            _ => {}
         }
     }
 
@@ -520,7 +526,7 @@ impl Library {
         }
     }
 
-    fn remove_from_playlist(&mut self, cx: &mut Context<Self>) {
+    pub fn remove_from_playlist(&mut self, cx: &mut Context<Self>) {
         let (Page::Playlist(playlist), Some(track)) = (&self.page, self.selected_track()) else {
             return;
         };
@@ -535,6 +541,18 @@ impl Library {
         self.change(change);
         self.rows.remove(self.selected);
         self.select(self.selected, cx);
+    }
+
+    /// Puts back the last track removed from a playlist.
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        let notice = match self.undo.pop() {
+            Some(change) => {
+                self.change(change);
+                "Putting it back…"
+            }
+            None => "Nothing to undo",
+        };
+        self.show_notice(notice.into(), cx);
     }
 
     fn change(&self, change: Change) {
@@ -569,7 +587,7 @@ mod tests {
     use std::{env, fs, process};
 
     use codetta_core::{Playlist, Row, Track, demo, store::Store, sync::ListedPlaylist};
-    use codetta_spotify::Remote;
+    use codetta_spotify::{Change, Remote};
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, base};
 
     use super::Page;
@@ -798,6 +816,33 @@ mod tests {
                 .playback
                 .update(cx, |playback, cx| playback.toggle(cx));
         });
+    }
+
+    #[gpui_kit::test]
+    fn one_stray_key_does_not_change_a_playlist(cx: &mut TestAppContext) {
+        let (library, cx) = open("removing", cx);
+        let notice = |cx: &mut VisualTestContext| {
+            library.read_with(cx, |library, _| library.notice.clone().unwrap())
+        };
+        cx.simulate_keystrokes("p");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(titles(&library, cx).len(), 3);
+        cx.simulate_keystrokes("x");
+        assert_eq!(titles(&library, cx).len(), 3);
+        assert!(notice(cx).ends_with("removes it from the playlist"));
+
+        library.update(cx, |library, _| {
+            library.undo.push(Change::Add {
+                playlist: "mine".into(),
+                track: "gone".into(),
+                position: Some(1),
+            });
+        });
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(notice(cx), "Putting it back…");
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(notice(cx), "Nothing to undo");
     }
 
     #[gpui_kit::test]

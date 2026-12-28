@@ -45,6 +45,8 @@ pub enum LibraryEvent {
     Opened(Remote, Result<Vec<Row>, String>),
     /// What came of a change the user made.
     Notice(String),
+    /// A track is gone from a playlist, and this would put it back.
+    Removed(Change),
 }
 
 /// Something only Spotify can show us.
@@ -55,13 +57,15 @@ pub enum Remote {
     Search(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     Like(Track),
     Unlike(Track),
     Add {
         playlist: String,
         track: String,
+        /// At the end if `None`. Counts like the one below.
+        position: Option<usize>,
     },
     Remove {
         playlist: String,
@@ -230,11 +234,11 @@ impl Worker {
                 self.emit(LibraryEvent::Opened(remote, rows));
             }
             Request::Change(change) => {
-                let notice = match self.change(change) {
-                    Ok(done) => done.into(),
-                    Err(error) => format!("That didn't work: {error}"),
+                let event = match self.change(change) {
+                    Ok(event) => event,
+                    Err(error) => LibraryEvent::Notice(format!("That didn't work: {error}")),
                 };
-                self.emit(LibraryEvent::Notice(notice));
+                self.emit(event);
                 // Even after a failure, so the app drops what it showed early.
                 self.emit(LibraryEvent::Changed);
             }
@@ -315,25 +319,33 @@ impl Worker {
         }
     }
 
-    fn change(&mut self, change: Change) -> Result<&'static str, Error> {
+    fn change(&mut self, change: Change) -> Result<LibraryEvent, Error> {
         let database = |error| Error::Other(database_error(&error));
-        match change {
+        let done = match change {
             Change::Like(track) => {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH);
                 let now = now.map_or(0, |time| time.as_secs() as i64);
                 self.connect()?.set_liked(&track.uri, Some(now))?;
                 self.store.set_liked(&track, Some(now)).map_err(database)?;
-                Ok("Added to Liked Songs")
+                "Added to Liked Songs"
             }
             Change::Unlike(track) => {
                 self.connect()?.set_liked(&track.uri, None)?;
                 self.store.set_liked(&track, None).map_err(database)?;
-                Ok("Removed from Liked Songs")
+                "Removed from Liked Songs"
             }
-            Change::Add { playlist, track } => {
-                self.connect()?.add_to_playlist(&playlist, &track)?;
+            Change::Add {
+                playlist,
+                track,
+                position,
+            } => {
+                self.connect()?
+                    .add_to_playlist(&playlist, &track, position)?;
                 self.sync_playlist(&playlist)?;
-                Ok("Added to playlist")
+                match position {
+                    Some(_) => "Back in the playlist",
+                    None => "Added to playlist",
+                }
             }
             Change::Remove {
                 playlist,
@@ -343,9 +355,14 @@ impl Worker {
                 self.connect()?
                     .remove_from_playlist(&playlist, &track, position)?;
                 self.sync_playlist(&playlist)?;
-                Ok("Removed from playlist")
+                return Ok(LibraryEvent::Removed(Change::Add {
+                    playlist,
+                    track,
+                    position: Some(position),
+                }));
             }
-        }
+        };
+        Ok(LibraryEvent::Notice(done.into()))
     }
 
     fn with_source<T>(

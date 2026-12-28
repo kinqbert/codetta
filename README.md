@@ -45,7 +45,9 @@ Linux. Quit Codetta and run it again to update.
 | `q`                                      | The queue                                        |
 | `e`, Shift+E                             | Add to the queue, play next                      |
 | Shift+J/K, Shift+up/down                 | Move a song in the queue                         |
-| `x`                                      | Remove from the open playlist or the queue       |
+| `x`                                      | Remove from the queue                            |
+| Shift+X                                  | Remove from the open playlist                    |
+| Cmd+Z or Ctrl+Z                          | Put it back in the playlist                      |
 | Shift+S, Shift+R                         | Shuffle; repeat all, one, off                    |
 | `?`                                      | Show the keys in the app                         |
 | `y`                                      | History                                          |
