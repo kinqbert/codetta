@@ -42,6 +42,9 @@ the development packages listed in `.github/workflows/ci.yml`.
 
 Media keys and the system's own player controls work too, once a song has played.
 
+Closing the window (Cmd+W or Ctrl+W) keeps the music playing. Click the Dock icon or
+start Codetta again to get it back. On Linux, closing it while nothing plays quits.
+
 ## Test
 
 ```sh

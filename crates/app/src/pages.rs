@@ -540,12 +540,13 @@ mod tests {
 
     use codetta_core::{Playlist, Row, Track, demo, store::Store, sync::ListedPlaylist};
     use codetta_spotify::Remote;
-    use gpui_kit::{Entity, TestAppContext, VisualTestContext, base};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, base};
 
     use super::Page;
     use crate::{
         Options,
         library::{Library, bind_keys},
+        playback::Playback,
     };
 
     fn song(index: u32, title: &str) -> Track {
@@ -603,7 +604,9 @@ mod tests {
             empty: false,
             timing: None,
         };
-        let (library, cx) = cx.add_window_view(|window, cx| Library::new(&options, window, cx));
+        let playback = cx.new(|cx| Playback::new(true, cx));
+        let (library, cx) =
+            cx.add_window_view(|window, cx| Library::new(&options, playback, window, cx));
         library.update(cx, |library, cx| {
             library.database = Some(database);
             library.load(cx);

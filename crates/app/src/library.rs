@@ -180,13 +180,17 @@ pub struct Library {
 }
 
 impl Library {
-    pub fn new(options: &Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        options: &Options,
+        playback: Entity<Playback>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         if options.bench.is_some() {
             cx.on_next_frame(window, Self::bench_frame);
         }
-        let playback = cx.new(|cx| Playback::new(options.demo, cx));
         cx.observe(&playback, |this, _, cx| {
             this.find_playing_cover(cx);
             this.queue_changed(cx);
@@ -720,10 +724,10 @@ impl Render for Library {
 #[cfg(test)]
 mod tests {
     use codetta_player::Status;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{AppContext as _, TestAppContext};
 
     use super::{Library, SEEK_STEP, bind_keys};
-    use crate::Options;
+    use crate::{Options, playback::Playback};
 
     #[gpui_kit::test]
     fn keys_reach_the_player(cx: &mut TestAppContext) {
@@ -739,7 +743,11 @@ mod tests {
             empty: false,
             timing: None,
         };
-        let (library, cx) = cx.add_window_view(|window, cx| Library::new(&options, window, cx));
+        let playback = cx.new(|cx| Playback::new(true, cx));
+        let (library, cx) = cx.add_window_view({
+            let playback = playback.clone();
+            |window, cx| Library::new(&options, playback, window, cx)
+        });
         cx.run_until_parked();
         cx.simulate_keystrokes("j j enter right space = =");
         library.read_with(cx, |library, cx| {
@@ -749,6 +757,18 @@ mod tests {
             assert_eq!(playback.status, Status::Paused);
             assert!(playback.position() >= SEEK_STEP as u64);
             assert_eq!(playback.volume, 50);
+        });
+
+        // Without the window, all of it goes except for the player.
+        let gone = library.downgrade();
+        drop(library);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        gone.assert_released();
+        playback.update(cx, |playback, cx| {
+            playback.toggle(cx);
+            assert_eq!(playback.status, Status::Playing);
+            playback.toggle(cx);
         });
     }
 }
