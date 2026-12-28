@@ -68,6 +68,18 @@ impl Queue {
         self.next.iter().map(|entry| &entry.track)
     }
 
+    /// Whether an upcoming track was added by hand, and is not from the list.
+    pub fn is_added(&self, index: usize) -> bool {
+        let entry = self.next.get(index);
+        entry.is_some_and(|entry| entry.place.is_none())
+    }
+
+    /// How many tracks added by hand come before the first one of the list.
+    pub fn added_first(&self) -> usize {
+        let from_list = self.next.iter().position(|entry| entry.place.is_some());
+        from_list.unwrap_or(self.next.len())
+    }
+
     pub fn version(&self) -> u64 {
         self.version
     }

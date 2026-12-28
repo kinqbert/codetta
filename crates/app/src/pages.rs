@@ -46,6 +46,15 @@ impl Page {
         }
     }
 
+    /// What to do here, for keys that only matter on this page.
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            Page::Queue => Some("Enter plays now  ·  ⇧J ⇧K move  ·  X removes"),
+            Page::AddTo(_) => Some("Enter adds the song  ·  Esc goes back"),
+            _ => None,
+        }
+    }
+
     /// What Spotify has to answer before the page is complete.
     fn remote(&self) -> Option<Remote> {
         match self {
@@ -345,9 +354,10 @@ impl Library {
                 self.open_page(Page::Album { uri, name }, cx);
             }
             (Row::Track(_), Page::Queue) => {
-                let index = self.selected;
-                self.playback
-                    .update(cx, |playback, cx| playback.jump(index, cx));
+                if let Some(index) = self.queue_index(self.selected) {
+                    self.playback
+                        .update(cx, |playback, cx| playback.jump(index, cx));
+                }
             }
             // The other results are not a list anyone wants to hear.
             (Row::Track(track), Page::Search(_) | Page::History) => {
@@ -412,7 +422,31 @@ impl Library {
     fn queued(&mut self, cx: &App) -> Vec<Row> {
         let queue = self.playback.read(cx).queue();
         self.queue_version = queue.version();
-        queue.next().cloned().map(Row::Track).collect()
+        self.added_first = queue.added_first();
+        let mut rows: Vec<_> = queue.next().cloned().map(Row::Track).collect();
+        if self.added_first < rows.len() {
+            rows.insert(self.added_first, Row::Heading("Next in the list".into()));
+        }
+        if self.added_first > 0 {
+            rows.insert(0, Row::Heading("Added by you".into()));
+        }
+        rows
+    }
+
+    /// The place in the queue of a row on its page. Headings don't have one.
+    pub fn queue_index(&self, row: usize) -> Option<usize> {
+        let added = self.added_first;
+        match added {
+            0 => row.checked_sub(1),
+            _ if row <= added => row.checked_sub(1),
+            // The second heading comes after the tracks added by hand.
+            _ => row.checked_sub(2).filter(|index| *index >= added),
+        }
+    }
+
+    fn queue_row(&self, index: usize) -> usize {
+        let second = self.added_first > 0 && index >= self.added_first;
+        index + 1 + usize::from(second)
     }
 
     /// Keeps the queue page current. Cheap when nothing changed, because this
@@ -444,34 +478,40 @@ impl Library {
     }
 
     pub fn move_in_queue(&mut self, up: bool, cx: &mut Context<Self>) {
-        let from = self.selected;
-        let to = if up {
-            from.checked_sub(1)
-        } else {
-            Some(from + 1)
-        };
-        if let (Page::Queue, Some(to)) = (&self.page, to) {
+        if self.page != Page::Queue || self.rows.is_empty() {
+            return;
+        }
+        let from = self.queue_index(self.selected);
+        let to = from.and_then(|from| match up {
+            true => from.checked_sub(1),
+            false => Some(from + 1),
+        });
+        if let (Some(from), Some(to)) = (from, to) {
             self.edit_queue(cx, |queue| if queue.swap(from, to) { to } else { from });
         }
     }
 
     pub fn remove(&mut self, cx: &mut Context<Self>) {
-        let index = self.selected;
         match self.page {
             // This changes the real playlist, so one stray key is not enough.
             Page::Playlist(_) => {
                 let notice = format!("{} removes it from the playlist", keys::name("⇧X"));
                 self.show_notice(notice, cx);
             }
-            Page::Queue if index < self.rows.len() => self.edit_queue(cx, |queue| {
-                queue.remove(index);
-                index
-            }),
+            Page::Queue if !self.rows.is_empty() => {
+                if let Some(index) = self.queue_index(self.selected) {
+                    self.edit_queue(cx, |queue| {
+                        queue.remove(index);
+                        index
+                    });
+                }
+            }
             _ => {}
         }
     }
 
-    /// Changes the queue while it is on screen. `edit` returns what to select.
+    /// Changes the queue while it is on screen. `edit` returns which of its
+    /// tracks to select.
     fn edit_queue(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Queue) -> usize) {
         let mut selected = 0;
         self.playback.update(cx, |playback, cx| {
@@ -480,7 +520,24 @@ impl Library {
         // Before `queue_changed` runs, which would look for the old selection.
         self.local = self.queued(cx);
         self.rows = self.local.clone();
-        self.select(selected, cx);
+        self.select(self.queue_row(selected), cx);
+    }
+
+    /// Selects the song that plays, if it is on this page.
+    pub fn find_playing(&mut self, cx: &mut Context<Self>) {
+        self.showing_keys = false;
+        let playing = self.playback.read(cx).queue().current();
+        let row = playing.and_then(|playing| {
+            let mut rows = self.rows.iter();
+            rows.position(|row| row.selectable() && row.uri() == playing.uri)
+        });
+        match row {
+            Some(row) => {
+                self.select(row, cx);
+                self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+            }
+            None => self.show_notice("The song that plays isn't on this page".into(), cx),
+        }
     }
 
     pub fn open_album(&mut self, cx: &mut Context<Self>) {
@@ -793,16 +850,26 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(current(cx), "Harbour");
         cx.simulate_keystrokes("q");
-        assert_eq!(titles(&library, cx), ["Hollow", "Meadow"]);
+        const LIST: &str = "# Next in the list";
+        const ADDED: &str = "# Added by you";
+        assert_eq!(titles(&library, cx), [LIST, "Hollow", "Meadow"]);
 
         cx.simulate_keystrokes("shift-j");
-        assert_eq!(titles(&library, cx), ["Meadow", "Hollow"]);
+        assert_eq!(titles(&library, cx), [LIST, "Meadow", "Hollow"]);
+        library.read_with(cx, |library, _| assert_eq!(library.selected, 2));
+        cx.simulate_keystrokes("shift-j shift-e");
+        let all = [ADDED, "Hollow", LIST, "Meadow", "Hollow"];
+        assert_eq!(titles(&library, cx), all);
+        // Into the list and back, over the heading.
+        cx.simulate_keystrokes("home shift-j");
+        assert_eq!(titles(&library, cx), [LIST, "Meadow", "Hollow", "Hollow"]);
+        library.read_with(cx, |library, _| assert_eq!(library.selected, 2));
+        cx.simulate_keystrokes("shift-k");
+        assert_eq!(titles(&library, cx), all);
         library.read_with(cx, |library, _| assert_eq!(library.selected, 1));
-        cx.simulate_keystrokes("shift-j shift-e k k");
-        assert_eq!(titles(&library, cx), ["Hollow", "Meadow", "Hollow"]);
         cx.simulate_keystrokes("x");
-        assert_eq!(titles(&library, cx), ["Meadow", "Hollow"]);
-        cx.simulate_keystrokes("j enter");
+        assert_eq!(titles(&library, cx), [LIST, "Meadow", "Hollow"]);
+        cx.simulate_keystrokes("end enter");
         assert_eq!(titles(&library, cx), [""; 0]);
         assert_eq!(current(cx), "Hollow");
         cx.simulate_keystrokes("shift-n");
@@ -811,6 +878,10 @@ mod tests {
         cx.simulate_keystrokes("n");
         cx.run_until_parked();
         assert_eq!(current(cx), "Hollow");
+        cx.simulate_keystrokes("h");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home c");
+        library.read_with(cx, |library, _| assert_eq!(library.selected, 1));
         library.update(cx, |library, cx| {
             library
                 .playback

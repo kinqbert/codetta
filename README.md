@@ -51,6 +51,7 @@ Linux. Quit Codetta and run it again to update.
 | Shift+S, Shift+R                         | Shuffle; repeat all, one, off                    |
 | `?`                                      | Show the keys in the app                         |
 | `y`                                      | History                                          |
+| `c`                                      | Find the song that plays on this page            |
 | Space, left/right, `-` `=`               | Pause, seek, volume                              |
 | Cmd+R or Ctrl+R, Cmd+Q or Ctrl+Q         | Sync, quit                                       |
 

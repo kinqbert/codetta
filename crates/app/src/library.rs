@@ -38,6 +38,8 @@ const COVER: f32 = 32.0;
 const MARGIN: usize = 12;
 /// Below this, there is only room for what matters most.
 pub const NARROW: Pixels = px(460.0);
+/// From here on, albums get a column of their own.
+const WIDE: Pixels = px(760.0);
 const SEEK_STEP: i64 = 10_000;
 const VOLUME_STEP: i8 = 5;
 
@@ -88,7 +90,8 @@ actions!(
         ToggleShuffle,
         ChangeRepeat,
         ShowHistory,
-        ToggleKeys
+        ToggleKeys,
+        FindPlaying
     ]
 );
 
@@ -143,6 +146,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-s", ToggleShuffle, context),
         KeyBinding::new("shift-r", ChangeRepeat, context),
         KeyBinding::new("y", ShowHistory, context),
+        KeyBinding::new("c", FindPlaying, context),
         KeyBinding::new("?", ToggleKeys, context),
         KeyBinding::new("?", ToggleKeys, Some("Keys")),
         KeyBinding::new("escape", ToggleKeys, Some("Keys")),
@@ -191,6 +195,8 @@ pub struct Library {
     pub incomplete: bool,
     /// The version of the queue on screen.
     pub queue_version: u64,
+    /// How many of its tracks are under "Added by you".
+    pub added_first: usize,
     /// `None` in demo mode.
     pub database: Option<PathBuf>,
     pub covers: Covers,
@@ -280,6 +286,7 @@ impl Library {
             play_when_loaded: false,
             incomplete: false,
             queue_version: 0,
+            added_first: 0,
             database: library_file().filter(|_| !options.demo),
             playing_cover: (None, None),
             service,
@@ -469,10 +476,11 @@ impl Library {
             .chain(self.playing_cover.1)
             .collect();
         self.covers.want(&wanted, pixels, window, cx);
-        visible.map(|index| self.row(index, cx)).collect()
+        let wide = window.viewport_size().width >= WIDE;
+        visible.map(|index| self.row(index, wide, cx)).collect()
     }
 
-    fn row(&mut self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn row(&mut self, index: usize, wide: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let row = &self.rows[index];
         let cover = row.cover().and_then(|id| self.covers.get(id));
         let line = div()
@@ -489,15 +497,24 @@ impl Library {
                 Row::Playlist(folder) => (&folder.name, folder.depth),
                 _ => return line,
             };
+            // Closer to what it is about than to what is above.
             return line
+                .items_end()
+                .pb_1()
                 .pl(indent(depth))
                 .text_xs()
                 .text_color(rgb(theme::MUTED))
                 .child(name.clone());
         }
 
-        let playing = self.playback.read(cx).queue().current();
+        let queue = self.playback.read(cx).queue();
+        let playing = queue.current();
         let playing = playing.is_some_and(|playing| playing.uri == row.uri());
+        // Moved down into the list, so the heading doesn't say it.
+        let added = self.page == Page::Queue
+            && self
+                .queue_index(index)
+                .is_some_and(|index| index >= self.added_first && queue.is_added(index));
         let line = line
             .hover(|line| line.bg(rgb(theme::HOVER)))
             .when(self.selected == index, |line| line.bg(rgb(theme::SELECTED)))
@@ -513,9 +530,25 @@ impl Library {
                 .child(cover_box(cover))
                 .child(two_lines(
                     track.title.clone(),
-                    format!("{} · {}", track.artist, track.album),
+                    match wide || track.album.is_empty() {
+                        true => track.artist.clone(),
+                        false => format!("{} · {}", track.artist, track.album),
+                    },
                     playing,
                 ))
+                .when(wide, |line| {
+                    let album = div().flex_1().min_w_0().truncate();
+                    line.child(
+                        album
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(track.album.clone()),
+                    )
+                })
+                .when(added, |line| {
+                    let tag = div().text_xs().text_color(rgb(theme::MUTED));
+                    line.child(tag.child("added by you"))
+                })
                 .when(self.liked.contains(&track.uri), |line| {
                     line.child(div().text_xs().text_color(rgb(theme::ACCENT)).child("♥"))
                 })
@@ -770,6 +803,7 @@ impl Render for Library {
                 window.focus(&this.focus, cx);
                 this.open_page(Page::History, cx);
             }))
+            .on_action(cx.listener(|this, _: &FindPlaying, _, cx| this.find_playing(cx)))
             .on_action(cx.listener(|this, _: &ToggleKeys, window, cx| {
                 this.toggle_keys(window, cx);
             }))
@@ -785,6 +819,16 @@ impl Render for Library {
             .when(matches!(self.page, Page::Search(_)), |page| {
                 page.child(self.search_bar())
             })
+            .children(self.page.hint().filter(|_| !self.showing_keys).map(|hint| {
+                div()
+                    .flex_none()
+                    .px_3()
+                    .pt_2()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(keys::name(hint))
+            }))
             .child(
                 // Only here, so its single-letter keys don't reach the search field.
                 div()

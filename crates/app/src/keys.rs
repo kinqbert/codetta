@@ -47,6 +47,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 5] = [
             ("Q", "Queue"),
             ("Y", "History"),
             ("/", "Search"),
+            ("C", "Find the song that plays"),
             ("Esc", "Back"),
         ],
     ),

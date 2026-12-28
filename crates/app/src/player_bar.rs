@@ -6,7 +6,8 @@ use gpui_kit::{prelude::*, *};
 
 use crate::{
     library::{
-        ChangeRepeat, Library, NARROW, Next, Previous, TogglePause, ToggleShuffle, cover_box,
+        ChangeRepeat, FindPlaying, Library, NARROW, Next, Previous, TogglePause, ToggleShuffle,
+        cover_box,
     },
     panels::tip,
     playback::{Playback, Stage},
@@ -104,8 +105,14 @@ impl Library {
                     .child(cover_box(cover))
                     .child(
                         div()
+                            .id("playing")
                             .flex_1()
                             .min_w_0()
+                            .cursor_pointer()
+                            .tooltip(tip("Find it on this page", "C"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(FindPlaying), cx);
+                            })
                             .child(div().truncate().child(title))
                             .child(
                                 div()
